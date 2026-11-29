@@ -1,4 +1,4 @@
-#if ANIMATOR_AS_CODE && MODULAR_AVATAR
+#if ANIMATOR_AS_CODE
 using System;
 using UnityEngine;
 using UnityEditor;
@@ -35,7 +35,7 @@ namespace AjisaiFlow.UnityAgent.Editor
 
         private const string DefaultSampleScript =
 @"// In-scope: AacFlBase aac, AacFlController ctrl, GameObject avatarRoot
-// Build a simple ON/OFF FX layer with an MA toggle.
+// Build a simple ON/OFF FX layer.
 var layer = ctrl.NewLayer(""SampleFx"");
 var p = layer.BoolParameter(""SampleOn"");
 
@@ -46,7 +46,9 @@ var on = layer.NewState(""ON"").WithAnimation(aac.NewClip(""SampleOn"")
 
 off.TransitionsTo(on).When(p.IsTrue());
 on.TransitionsTo(off).When(p.IsFalse());
-
+" +
+#if ANIMATOR_AS_CODE_MODULAR_AVATAR
+@"
 // Holder GameObject + MA Merge + Menu
 var holder = new GameObject(""AAC_Sample"");
 UnityEditor.Undo.RegisterCreatedObjectUndo(holder, ""AAC Sample"");
@@ -58,6 +60,11 @@ maAc.EditMenuItemOnSelf().Toggle(p).Name(""Sample Toggle"");
 
 return ""Built SampleFx layer (OFF/ON) + MA toggle holder"";
 ";
+#else
+@"
+return ""Built SampleFx layer (OFF/ON)"";
+";
+#endif
 
         [MenuItem(UnityAgentMenu.AnimatorAsCodeTest, false, UnityAgentMenu.AnimatorAsCodeTestOrder)]
         public static void Open()
@@ -194,8 +201,7 @@ return ""Built SampleFx layer (OFF/ON) + MA toggle holder"";
 
             var hint = new Label(
                 "In-scope: AacFlBase aac, AacFlController ctrl, GameObject avatarRoot\n" +
-                "Auto-imported: System(.Linq, .Collections.Generic), UnityEngine, UnityEditor(.Animations),\n" +
-                "  AnimatorAsCode.V1(.VRC, .ModularAvatar), VRC.SDK3.Avatars.Components.\n" +
+                "Auto-imported: " + AnimatorAsCodeTools.ScriptNamespaces + ".\n" +
                 "Use `return \"summary\";` to log what you built.");
             hint.style.color = _theme.OnSurfaceVariant;
             hint.style.fontSize = 11;
