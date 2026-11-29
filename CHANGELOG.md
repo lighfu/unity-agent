@@ -6,6 +6,12 @@
 
 ## [Unreleased]
 
+## [0.18.0-alpha.2] - 2026-11-29
+
+### Fixed
+
+- Animator As Code の Modular Avatar 拡張が未導入の環境で、UnityAgent のコンパイルが `CS0234` で失敗する問題を修正。AAC 本体だけでもビルダーツールを利用でき、導入済みの VRChat・Modular Avatar 拡張をスニペットに読み込む。
+
 ## [0.18.0-alpha.1] - 2026-11-25
 
 ### Added
@@ -731,7 +737,8 @@
 - Claude CLI プロバイダーが出力をリアルタイムに流していなかった
 - 固定のタイムアウトを、無応答の時間で判定するタイムアウトに変えた。応答中なのにタイムアウトする誤判定を防ぐ
 
-[Unreleased]: https://github.com/lighfu/unity-agent/compare/editor-v0.18.0-alpha.1...HEAD
+[Unreleased]: https://github.com/lighfu/unity-agent/compare/editor-v0.18.0-alpha.2...HEAD
+[0.18.0-alpha.2]: https://github.com/lighfu/unity-agent/compare/editor-v0.18.0-alpha.1...editor-v0.18.0-alpha.2
 [0.18.0-alpha.1]: https://github.com/lighfu/unity-agent/compare/editor-v0.17.0...editor-v0.18.0-alpha.1
 [0.17.0]: https://github.com/lighfu/unity-agent/compare/editor-v0.16.1...editor-v0.17.0
 [0.16.1]: https://github.com/lighfu/unity-agent/compare/editor-v0.16.0...editor-v0.16.1
