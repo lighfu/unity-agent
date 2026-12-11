@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+## [0.18.0-alpha.4] - 2026-12-11
+
 ### Fixed
 
 - `ApplyScriptChanges` を一度使うと、その Unity がスクリプトを直してもドメインをリロードしなくなる問題（0.18.0-alpha.3）。コンパイル成功の直後に掛けたリロードの停止（`LockReloadAssemblies`）が、リロードをまたいで残っていた。リロードが始まる直前に停止を解き、前のドメインが残した停止もリロード後に解く。最初の呼び出しはリロードで切れることが多いので、説明文を、`resumeId:'last'` で呼び直す形に改めた
@@ -766,7 +768,8 @@
 - Claude CLI プロバイダーが出力をリアルタイムに流していなかった
 - 固定のタイムアウトを、無応答の時間で判定するタイムアウトに変えた。応答中なのにタイムアウトする誤判定を防ぐ
 
-[Unreleased]: https://github.com/lighfu/unity-agent/compare/editor-v0.18.0-alpha.3...HEAD
+[Unreleased]: https://github.com/lighfu/unity-agent/compare/editor-v0.18.0-alpha.4...HEAD
+[0.18.0-alpha.4]: https://github.com/lighfu/unity-agent/compare/editor-v0.18.0-alpha.3...editor-v0.18.0-alpha.4
 [0.18.0-alpha.3]: https://github.com/lighfu/unity-agent/compare/editor-v0.18.0-alpha.2...editor-v0.18.0-alpha.3
 [0.18.0-alpha.2]: https://github.com/lighfu/unity-agent/compare/editor-v0.18.0-alpha.1...editor-v0.18.0-alpha.2
 [0.18.0-alpha.1]: https://github.com/lighfu/unity-agent/compare/editor-v0.17.0...editor-v0.18.0-alpha.1
