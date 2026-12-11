@@ -18,7 +18,7 @@ namespace AjisaiFlow.UnityAgent.Editor.Tools
     /// <summary>
     /// VRChat SDK "Build &amp; Test" as a start-then-poll pair (#29).
     ///
-    /// A real avatar build takes minutes and the MCP transport abandons a call at 120 s, so a
+    /// A real avatar build takes minutes and MCP clients abandon a call at about 60 s, so a
     /// single call can never both start the build and report how it ended. StartVRChatBuildTest
     /// returns a job id; the SDK is called a few editor ticks later, from the driver, so the reply
     /// is already on its way before the build takes the main thread. GetVRChatBuildTestResult
@@ -41,9 +41,12 @@ namespace AjisaiFlow.UnityAgent.Editor.Tools
         /// Upper bound for GetVRChatBuildTestResult's waitSeconds. MCP clients commonly stop waiting
         /// for a call after 60 s (Claude Code does, exactly at 60.0 s), and the bridge then discards
         /// the late reply as an orphan. EditorStateTools.MaxToolSeconds (110 s) only beats the
-        /// transport's own 120 s limit, so waits of 60 or 90 s were cut off every time.
+        /// transport's own 120 s limit, so waits of 60 or 90 s were cut off every time. The shared
+        /// client-safe cap (#33) is used instead.
         /// </summary>
-        const int MaxWaitSeconds = 50;
+        const int MaxWaitSeconds = EditorStateTools.MaxClientWaitSeconds;
+
+        const string ContinueHint = "Call GetVRChatBuildTestResult again to keep waiting.";
 
         /// <summary>
         /// Editor ticks between StartVRChatBuildTest returning and the SDK being called. The invoker
@@ -105,8 +108,9 @@ namespace AjisaiFlow.UnityAgent.Editor.Tools
         [AgentTool(@"Start the VRChat SDK 'Build & Test' for an avatar and return a jobId at once; read the
 outcome with GetVRChatBuildTestResult.
 
-A real avatar build takes minutes, far past the 120 s limit of one MCP call, so this never waits
-for the build: it replies first and the SDK build begins a few editor ticks later.
+A real avatar build takes minutes, far past what one MCP call may wait (clients abandon a call at
+about 60 s), so this never waits for the build: it replies first and the SDK build begins a few
+editor ticks later. Read the outcome by calling GetVRChatBuildTestResult again until it is done.
 
 It builds through the SDK's public builder API (IVRCSdkAvatarBuilderApi.BuildAndTest): NDMF and
 every other build hook run exactly as when the user clicks Build & Test, and the result is added
@@ -120,8 +124,8 @@ would be auto-confirmed), a Windows / Android / iOS build target, and the avatar
 SDK Control Panel. The panel is opened automatically, but the SDK creates the builder only while
 logged in (see CheckVRChatAuthentication).
 If the avatar has no blueprint ID, the SDK assigns a local test ID, which marks the scene dirty.
-One build at a time. The jobId does not survive a domain reload; GetVRChatBuildTestResult then
-reports the job as lost.",
+One build at a time. The jobId and recorded result survive domain reloads in this editor session.
+If the reload interrupts the build, GetVRChatBuildTestResult reports state 'lost'.",
             Category = "VRChat Publishing", Risk = ToolRisk.Caution, RiskExplicit = true)]
         public static IEnumerator StartVRChatBuildTest(string avatarRootName)
         {
@@ -148,6 +152,14 @@ reports the job as lost.",
 
             string busy = DescribeRunningJob();
             if (busy != null) { yield return "Error: " + busy; yield break; }
+            // An upload job (#33) drives the SDK builders; a second build would collide.
+            string upload = VRChatUploadTools.DescribeUploadForEditorState();
+            if (upload != null)
+            {
+                yield return $"Error: a VRChat upload is running ({upload}). " +
+                             "Wait for GetVRChatAvatarUploadResult / GetVRChatWorldUploadResult to report it finished, then start the Build & Test.";
+                yield break;
+            }
 
             // The SDK checks this only after it has switched its state to Building, and throws
             // without resetting that state, which leaves the panel stuck. Refuse up front instead.
@@ -207,13 +219,18 @@ reports the job as lost.",
                 yield break;
             }
 
+            // The SDK's own state also covers an upload no job tracks any more: the Control Panel's,
+            // or one of ours whose timeout grace ran out while the SDK kept uploading.
             string sdkState = null;
+            string sdkUploadState = null;
             try { sdkState = builder.GetType().GetProperty("BuildState")?.GetValue(builder)?.ToString(); }
             catch { }
-            if (sdkState == "Building")
+            try { sdkUploadState = builder.GetType().GetProperty("UploadState")?.GetValue(builder)?.ToString(); }
+            catch { }
+            if (sdkState == "Building" || sdkUploadState == "Uploading")
             {
-                yield return "Error: the VRChat SDK is already building (started from the Control Panel or another tool). " +
-                             "Wait for it to finish, then retry.";
+                yield return $"Error: the VRChat SDK is already building/uploading (Control Panel or another tool; BuildState={sdkState}, " +
+                             $"UploadState={sdkUploadState}). Wait for it to finish, then retry.";
                 yield break;
             }
 
@@ -242,7 +259,7 @@ reports the job as lost.",
             if (note != null) sb.AppendLine($"note: {note}");
             sb.AppendLine($"Poll with GetVRChatBuildTestResult(jobId:'{job.Id}', waitSeconds:50) until state is succeeded or failed.");
             sb.Append("The SDK holds the editor's main thread for most of the build, so other tools will queue until it ends. " +
-                      "GetVRChatBuildTestResult and GetEditorState keep answering. The jobId does not survive a domain reload.");
+                      "GetVRChatBuildTestResult and GetEditorState keep answering. The jobId remains queryable after a domain reload.");
             yield return sb.ToString();
         }
 
@@ -262,7 +279,7 @@ This is answered off the main thread, so it works while the SDK build holds the 
 waitSeconds: wait up to this long for the build to finish before answering (default 0 = answer now).
   Capped at 50 s: MCP clients commonly give up on a call after 60 s, and a reply that arrives later
   is thrown away. A build usually takes minutes, so call again with waitSeconds:50 until the state
-  is succeeded or failed.
+  is succeeded or failed. A capped value is reported on a 'note:' line.
 jobId: omit for the most recent build.
 
 After a domain reload the in-memory job is gone. The answer then comes from the editor-session
@@ -277,8 +294,8 @@ record: the recorded outcome if the build had finished, or state 'lost' if the r
                 yield break;
             }
 
-            if (waitSeconds > MaxWaitSeconds) waitSeconds = MaxWaitSeconds;
-            double deadline = EditorApplication.timeSinceStartup + Math.Max(0, waitSeconds);
+            int wait = EditorStateTools.ClampClientWait(waitSeconds, "waitSeconds", ContinueHint, out string note, MaxWaitSeconds);
+            double deadline = EditorApplication.timeSinceStartup + wait;
             while (true)
             {
                 // Don't leave a finished task for the driver's next tick when the answer is wanted now.
@@ -286,7 +303,7 @@ record: the recorded outcome if the build had finished, or state 'lost' if the r
                 if (IsFinished(job) || EditorApplication.timeSinceStartup >= deadline) break;
                 yield return null;
             }
-            yield return Describe(job);
+            yield return WithNote(Describe(job), note);
         }
 
         // ─── off-main-thread entry points ───
@@ -303,13 +320,13 @@ record: the recorded outcome if the build had finished, or state 'lost' if the r
             if (job == null)
                 return () => DescribeFromSession(jobId);
 
-            int limitMs = Math.Min(Math.Max(0, waitSeconds), MaxWaitSeconds) * 1000;
+            int limitMs = EditorStateTools.ClampClientWait(waitSeconds, "waitSeconds", ContinueHint, out string note, MaxWaitSeconds) * 1000;
             return () =>
             {
                 var waited = Stopwatch.StartNew();
                 while (!IsFinished(job) && waited.ElapsedMilliseconds < limitMs)
                     Thread.Sleep(250);
-                return Describe(job);
+                return WithNote(Describe(job), note);
             };
         }
 
@@ -687,8 +704,8 @@ record: the recorded outcome if the build had finished, or state 'lost' if the r
             return $"jobId: {id}\n" +
                    $"avatar: {avatar}\n" +
                    $"state: lost (a domain reload happened while this Build & Test was running; it started at {started} UTC)\n" +
-                   "The SDK's build task lived in the unloaded domain, so its outcome was never recorded and the build most likely did not complete. " +
-                   "GetConsoleLogs shows how far the SDK got; start a new build with StartVRChatBuildTest.";
+                   "The SDK's build task lived in the unloaded domain and its outcome is unknown. " +
+                   "Inspect GetConsoleLogs and the build output before deciding whether to start a new build.";
         }
 
         static string RunningRecord(BuildTestJob job)
@@ -734,6 +751,9 @@ record: the recorded outcome if the build had finished, or state 'lost' if the r
                 }
             }
         }
+
+        /// <summary>Appends the wait-cap note (#33) on its own line when there is one.</summary>
+        static string WithNote(string text, string note) => note == null ? text : text + "\n" + note;
 
         static string Quoted(string s) => s == null ? "(none yet)" : $"\"{OneLine(s)}\"";
 

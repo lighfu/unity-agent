@@ -11,6 +11,7 @@ using System.Threading;
 using System.Threading.Tasks;
 
 using AjisaiFlow.UnityAgent.SDK;
+using AjisaiFlow.UnityAgent.Editor.MCP;
 
 namespace AjisaiFlow.UnityAgent.Editor.Tools
 {
@@ -39,12 +40,20 @@ namespace AjisaiFlow.UnityAgent.Editor.Tools
         private const string WorldBuilderInterfaceName = "VRC.SDK3.Editor.IVRCSdkWorldBuilderApi";
         private const string SceneDescriptorTypeName = "VRC.SDKBase.VRC_SceneDescriptor";
 
-        private const int ApiCallTimeoutSeconds = 60;
+        /// <summary>
+        /// One VRChat API call. Below the MCP client's ~60 s patience (#33); a tool that chains calls
+        /// gives each one only what is left of its budget (CallBudget).
+        /// </summary>
+        private const int ApiCallTimeoutSeconds = 40;
+        /// <summary>A call budget with less than this left starts no further API call.</summary>
+        private const int MinApiCallSeconds = 5;
 
         // ─── Authentication ───
 
         [AgentTool("Check whether the VRChat SDK session is authenticated (logged in). Reports only the status, display name and publish permissions — never credentials. " +
             "If not logged in but saved credentials exist and autoInitialize=true, opens the VRChat SDK Control Panel and waits up to timeoutSeconds for the session to restore. " +
+            "timeoutSeconds: default 20, range 3..50 (MCP clients abandon a call at about 60 s; a capped value is reported on a 'note:' line). " +
+            "If the session has not restored yet, call again to keep waiting. " +
             "Requires the VRChat SDK.",
             Category = "VRChat Publishing")]
         public static IEnumerator CheckVRChatAuthentication(bool autoInitialize = true, int timeoutSeconds = 20)
@@ -85,15 +94,21 @@ namespace AjisaiFlow.UnityAgent.Editor.Tools
             string openError = EnsureControlPanelOpen();
             if (openError != null) { yield return openError; yield break; }
 
-            double deadline = EditorApplication.timeSinceStartup + Mathf.Clamp(timeoutSeconds, 3, 120);
+            // One call must end before the MCP client gives up on it (#33); a longer wait is a second call.
+            int wait = Math.Max(3, EditorStateTools.ClampClientWait(timeoutSeconds, "timeoutSeconds",
+                "The SDK keeps restoring the session in the background; call CheckVRChatAuthentication again to keep waiting.",
+                out string note));
+            double deadline = EditorApplication.timeSinceStartup + wait;
             while (!IsLoggedIn(apiUserType) && EditorApplication.timeSinceStartup < deadline)
                 yield return null;
 
             if (IsLoggedIn(apiUserType))
-                yield return DescribeAuthState(apiUserType);
+                yield return note == null ? DescribeAuthState(apiUserType) : DescribeAuthState(apiUserType) + "\n" + note;
             else
-                yield return $"Not authenticated: saved credentials exist but the session did not restore within {Mathf.Clamp(timeoutSeconds, 3, 120)}s. " +
-                             "The saved session may have expired — ask the user to log in via the VRChat SDK Control Panel (already opened).";
+                yield return $"Not authenticated: saved credentials exist but the session did not restore within {wait}s. " +
+                             "The SDK keeps restoring it in the background, so call CheckVRChatAuthentication again to keep waiting. " +
+                             "If it still does not restore, the saved session may have expired — ask the user to log in via the VRChat SDK Control Panel (already opened)." +
+                             (note == null ? "" : "\n" + note);
         }
 
         [AgentTool("Open (and focus) the VRChat SDK Control Panel window. Use it to let the user log in, or to prepare the SDK builders before uploading. Requires the VRChat SDK.",
@@ -108,7 +123,8 @@ namespace AjisaiFlow.UnityAgent.Editor.Tools
 
         [AgentTool("List the current user's uploaded VRChat content from the VRChat API (equivalent of the SDK Content Manager tab). " +
             "contentType: 'avatars', 'worlds' or 'both'. Returns ID, name, visibility (releaseStatus), version, last update and platforms per item. " +
-            "count: max items per type (1-100). Requires a logged-in VRChat SDK session (see CheckVRChatAuthentication).",
+            "count: max items per type (1-100). Requires a logged-in VRChat SDK session (see CheckVRChatAuthentication). " +
+            "One call stays under 50 s: if the API is slow, 'both' may report one side as skipped; call again for that side.",
             Category = "VRChat Publishing")]
         public static IEnumerator ListVRChatUploadedContent(string contentType = "both", int count = 20, int offset = 0)
         {
@@ -124,6 +140,8 @@ namespace AjisaiFlow.UnityAgent.Editor.Tools
             string guard = RequireSdkAndLogin(out _);
             if (guard != null) { yield return guard; yield break; }
 
+            // Two sequential calls must still answer before the MCP client gives up (#33).
+            var budget = new CallBudget();
             // In 'both' mode a failure on one side must not throw away the other side's
             // already-fetched results — degrade to a warning instead.
             bool partial = contentType == "both";
@@ -131,7 +149,7 @@ namespace AjisaiFlow.UnityAgent.Editor.Tools
             if (contentType == "avatars" || contentType == "both")
             {
                 var res = new TaskResult();
-                var drive = FetchContentList("avatars", VrcAvatarTypeName, count, offset, res);
+                var drive = FetchContentList("avatars", VrcAvatarTypeName, count, offset, res, budget.NextCallSeconds);
                 while (drive.MoveNext()) yield return drive.Current;
                 if (res.Error != null)
                 {
@@ -144,10 +162,15 @@ namespace AjisaiFlow.UnityAgent.Editor.Tools
                     AppendAvatarList(sb, res.Value as IEnumerable, offset);
                 }
             }
-            if (contentType == "worlds" || contentType == "both")
+            if (contentType == "both" && budget.Exhausted)
+            {
+                sb.AppendLine("Warning: world list skipped — the avatar list used up this call's time (MCP clients give up at about 60 s). " +
+                              "Call ListVRChatUploadedContent(contentType:'worlds') for it.");
+            }
+            else if (contentType == "worlds" || contentType == "both")
             {
                 var res = new TaskResult();
-                var drive = FetchContentList("worlds", VrcWorldTypeName, count, offset, res);
+                var drive = FetchContentList("worlds", VrcWorldTypeName, count, offset, res, budget.NextCallSeconds);
                 while (drive.MoveNext()) yield return drive.Current;
                 if (res.Error != null)
                 {
@@ -179,11 +202,16 @@ namespace AjisaiFlow.UnityAgent.Editor.Tools
             string guard = RequireSdkAndLogin(out _);
             if (guard != null) { yield return guard; yield break; }
 
+            // One call, bounded by ApiCallTimeoutSeconds (40 s), so it answers before the MCP client gives up (#33).
             var res = new TaskResult();
             var drive = InvokeApiTask(isAvatar ? "GetAvatar" : "GetWorld",
                 new object[] { contentId, true, CancellationToken.None }, res);
             while (drive.MoveNext()) yield return drive.Current;
-            if (res.Error != null) { yield return res.Error; yield break; }
+            if (res.Error != null)
+            {
+                yield return res.TimedOut ? res.Error + " Call GetVRChatContentInfo again." : res.Error;
+                yield break;
+            }
 
             yield return isAvatar ? DescribeAvatarDetail(res.Value) : DescribeWorldDetail(res.Value);
         }
@@ -197,7 +225,11 @@ namespace AjisaiFlow.UnityAgent.Editor.Tools
             "tags: comma separated; plain words get the author_tag_ prefix automatically. " +
             "The SDK Control Panel opens automatically and the SDK may show its copyright-agreement dialog once per session. " +
             "Refuses to run in batch mode (the consent dialogs cannot be shown there). " +
-            "Runs a full SDK/NDMF build plus network upload — can take several minutes.",
+            "Starts the build+upload as a job and returns a jobId at once; read the outcome with GetVRChatAvatarUploadResult(jobId, waitSeconds:50), " +
+            "calling again until succeeded, failed or lost. " +
+            "Only one VRChat upload (avatar or world) at a time: a call while one runs returns the running jobId and starts nothing. " +
+            "timeoutSeconds bounds the whole job (60..7200), not this call. " +
+            "Requires a Windows / Android / iOS build target and an avatar that is active in the hierarchy.",
             Category = "VRChat Publishing", Risk = ToolRisk.Dangerous)]
         public static IEnumerator UploadVRChatAvatar(
             string avatarRootName,
@@ -209,6 +241,22 @@ namespace AjisaiFlow.UnityAgent.Editor.Tools
             bool confirmPublic = false,
             int timeoutSeconds = 1800)
         {
+            // Single flight first (#33): a caller whose previous call was abandoned by its MCP client
+            // must get the running job back, never a second upload of the same avatar.
+            var running = FindRunningUpload();
+            if (running != null)
+            {
+                yield return DescribeAlreadyRunning(running, avatarRootName, requestedWorld: false);
+                yield break;
+            }
+            string buildTest = VRChatBuildTestTools.DescribeRunningForEditorState();
+            if (buildTest != null)
+            {
+                yield return $"Error: a VRChat Build & Test is running ({buildTest}). " +
+                             "Wait for GetVRChatBuildTestResult to report it finished, then upload.";
+                yield break;
+            }
+
             string interactive = RequireInteractiveSession();
             if (interactive != null) { yield return interactive; yield break; }
 
@@ -238,6 +286,16 @@ namespace AjisaiFlow.UnityAgent.Editor.Tools
                 yield break;
             }
 
+            // The SDK checks the build target only after it has switched its state to Building (and
+            // then leaves the panel stuck), so refuse up front, as StartVRChatBuildTest does.
+            var buildTarget = EditorUserBuildSettings.activeBuildTarget;
+            if (buildTarget != BuildTarget.StandaloneWindows && buildTarget != BuildTarget.StandaloneWindows64
+                && buildTarget != BuildTarget.Android && buildTarget != BuildTarget.iOS)
+            {
+                yield return $"Error: the VRChat SDK builds avatars only for Windows, Android and iOS build targets; the active target is {buildTarget}.";
+                yield break;
+            }
+
             var go = MeshAnalysisTools.FindGameObject(avatarRootName);
             if (go == null) { yield return $"Error: GameObject '{avatarRootName}' not found."; yield break; }
             if (VRChatTools.FindAvatarDescriptor(avatarRootName) == null)
@@ -245,9 +303,21 @@ namespace AjisaiFlow.UnityAgent.Editor.Tools
                 yield return $"Error: No VRCAvatarDescriptor found on '{avatarRootName}'.";
                 yield break;
             }
+            // The SDK rejects a disabled avatar only in its validation pass, after the whole export.
+            if (!go.activeInHierarchy)
+            {
+                yield return $"Error: '{avatarRootName}' is disabled in the scene hierarchy. The VRChat SDK refuses to build a disabled avatar, " +
+                             "but only after the whole export has run. Enable it first (and disable it again afterwards if it should stay hidden).";
+                yield break;
+            }
 
+            string note = null;
             var pm = go.GetComponent(pmType);
-            if (pm == null) pm = Undo.AddComponent(go, pmType);
+            if (pm == null)
+            {
+                pm = Undo.AddComponent(go, pmType);
+                note = "a PipelineManager was added to the avatar root (the SDK refuses to build without one).";
+            }
             var blueprintField = pmType.GetField("blueprintId");
             string blueprintId = blueprintField?.GetValue(pm) as string ?? "";
             bool isNew = string.IsNullOrWhiteSpace(blueprintId);
@@ -293,8 +363,11 @@ namespace AjisaiFlow.UnityAgent.Editor.Tools
             {
                 // Update path: start from the remote record so untouched fields keep their
                 // values, and so the SDK's ContentInfoEqual never sees null Name/Tags.
+                // Bounded tighter than other API calls so this start call stays inside the
+                // MCP client's patience (#33).
                 var fetch = new TaskResult();
-                var fetchDrive = InvokeApiTask("GetAvatar", new object[] { blueprintId, true, CancellationToken.None }, fetch);
+                var fetchDrive = InvokeApiTask("GetAvatar", new object[] { blueprintId, true, CancellationToken.None }, fetch,
+                    UploadStartApiTimeoutSeconds);
                 while (fetchDrive.MoveNext()) yield return fetchDrive.Current;
                 if (fetch.Error != null)
                 {
@@ -316,21 +389,32 @@ namespace AjisaiFlow.UnityAgent.Editor.Tools
             bool becomesPublic = finalStatus == "public" && (isNew || previousStatus != "public");
             if (becomesPublic)
             {
+                // Consent belongs to the request that asked for it: the dialog stays in this call,
+                // and no job exists unless the human approved.
                 string gateError = GatePublicRelease("avatar", GetProp(avatarData, "Name") as string ?? avatarRootName, confirmPublic);
                 if (gateError != null) { yield return gateError; yield break; }
             }
 
             string openError = EnsureControlPanelOpen();
             if (openError != null) { yield return openError; yield break; }
-            yield return null; // let the panel finish OnEnable before asking it for builders
 
-            object builder;
+            // The panel registers its builders while building its UI, one tick after GetWindow at
+            // the earliest and a few more on a cold open (same wait as StartVRChatBuildTest).
+            object builder = null;
             string builderError = null;
-            try { builder = GetSdkBuilder(builderInterface, out builderError); }
-            catch (Exception e) { builder = null; builderError = $"Error: TryGetBuilder failed: {Describe(e)}"; }
+            var waitForBuilder = System.Diagnostics.Stopwatch.StartNew();
+            while (true)
+            {
+                yield return null;
+                try { builder = GetSdkBuilder(builderInterface, out builderError); }
+                catch (Exception e) { builder = null; builderError = $"Error: TryGetBuilder failed: {Describe(e)}"; }
+                if (builder != null || waitForBuilder.Elapsed.TotalSeconds > 5) break;
+            }
             if (builder == null)
             {
-                yield return builderError ?? "Error: Could not acquire the VRChat avatar builder from the SDK Control Panel.";
+                yield return (builderError ?? "Error: Could not acquire the VRChat avatar builder from the SDK Control Panel.") +
+                             "\nThe SDK creates its avatar builder on the panel's Builder tab, and only while logged in. " +
+                             "Run CheckVRChatAuthentication (it can restore a saved session), then retry.";
                 yield break;
             }
 
@@ -347,71 +431,160 @@ namespace AjisaiFlow.UnityAgent.Editor.Tools
                     break;
                 }
             }
-            if (buildAndUpload == null)
+            if (buildAndUpload == null || !typeof(Task).IsAssignableFrom(buildAndUpload.ReturnType))
             {
                 yield return "Error: IVRCSdkAvatarBuilderApi.BuildAndUpload(GameObject, VRCAvatar, string, CancellationToken) not found (VRChat SDK version mismatch?).";
                 yield break;
             }
 
-            var progress = new UploadProgressTracker();
-            var cts = new CancellationTokenSource();
-            var result = new TaskResult();
-            bool finished = false;
-            // try/finally (no catch, so yields are legal) — when the user cancels the tool
-            // mid-run the invoker disposes this iterator, and the finally is the only place
-            // that still cancels the SDK task and detaches the progress handler.
-            try
+            // The SDK's own state is the only sign of a build/upload this tool did not start (the
+            // Control Panel, or a job of ours whose timeout grace ran out while the SDK kept going).
+            var buildStateProp = builder.GetType().GetProperty("BuildState");
+            var uploadStateProp = builder.GetType().GetProperty("UploadState");
+            string sdkBuildState = SafePropToString(buildStateProp, builder);
+            string sdkUploadState = SafePropToString(uploadStateProp, builder);
+            if (sdkBuildState == "Building" || sdkUploadState == "Uploading")
             {
-                progress.Attach(builder);
-
-                Task task = null;
-                try
-                {
-                    task = (Task)buildAndUpload.Invoke(builder, new object[] { go, avatarData, resolvedThumbnail, cts.Token });
-                }
-                catch (Exception e)
-                {
-                    result.Error = $"Error: BuildAndUpload failed to start: {Describe(e)}";
-                }
-
-                if (result.Error == null && task == null)
-                    result.Error = "Error: BuildAndUpload did not return a task.";
-
-                if (result.Error == null)
-                {
-                    ToolProgress.Report(0.02f, "VRChat アップロード準備中...", "SDK の同意ダイアログが表示された場合は応答してください");
-                    var awaiter = AwaitUploadTask(task, cts, Mathf.Clamp(timeoutSeconds, 60, 7200), builder, progress, result);
-                    while (awaiter.MoveNext()) yield return awaiter.Current;
-                }
-                finished = true;
-            }
-            finally
-            {
-                if (!finished)
-                {
-                    try { cts.Cancel(); } catch { }
-                }
-                progress.Detach();
-                cts.Dispose();
-                ToolProgress.Clear();
-            }
-
-            if (result.Error != null)
-            {
-                yield return result.Error;
+                yield return $"Error: the VRChat SDK is already building/uploading (Control Panel or another tool; BuildState={sdkBuildState}, " +
+                             $"UploadState={sdkUploadState}). Nothing was started. Wait for it to finish, then check " +
+                             "ListVRChatUploadedContent / GetVRChatContentInfo before uploading again.";
                 yield break;
             }
 
-            string finalBlueprintId = blueprintField?.GetValue(pm) as string ?? blueprintId;
-            var summary = new StringBuilder();
-            summary.Append(isNew
-                ? $"Success: NEW avatar '{GetProp(avatarData, "Name")}' uploaded to VRChat. ID: {finalBlueprintId}."
-                : $"Success: Avatar '{GetProp(avatarData, "Name")}' ({finalBlueprintId}) updated on VRChat.");
-            summary.Append($" Visibility: {finalStatus}.");
-            summary.Append($" Platform: {EditorUserBuildSettings.activeBuildTarget}.");
-            if (!isNew && previousStatus == "public" && finalStatus == "public")
-                summary.Append(" Note: this avatar is PUBLIC — the update is immediately visible to everyone.");
-            yield return summary.ToString();
+            // This call yielded while it fetched and waited for the builder; another start may
+            // have registered meanwhile.
+            var raced = FindRunningUpload();
+            if (raced != null)
+            {
+                yield return DescribeAlreadyRunning(raced, avatarRootName, requestedWorld: false);
+                yield break;
+            }
+            buildTest = VRChatBuildTestTools.DescribeRunningForEditorState();
+            if (buildTest != null)
+            {
+                yield return $"Error: a VRChat Build & Test is running ({buildTest}). " +
+                             "Wait for GetVRChatBuildTestResult to report it finished, then upload.";
+                yield break;
+            }
+
+            var job = new UploadJob
+            {
+                Id = AvatarJobPrefix + Guid.NewGuid().ToString("N").Substring(0, 8),
+                IsWorld = false,
+                Subject = AvatarAnatomyTools.GetHierarchyPathInternal(go),
+                ContentName = GetProp(avatarData, "Name") as string ?? avatarRootName,
+                IsNew = isNew,
+                BlueprintIdBefore = blueprintId,
+                FinalStatus = finalStatus,
+                PreviousStatus = previousStatus,
+                StartedUtc = DateTime.UtcNow,
+                TimeoutSeconds = Mathf.Clamp(timeoutSeconds, 60, 7200),
+                Note = note,
+                Builder = builder,
+                StartSdk = token => (Task)buildAndUpload.Invoke(builder, new object[] { go, avatarData, resolvedThumbnail, token }),
+                BuildStateProp = buildStateProp,
+                UploadStateProp = uploadStateProp,
+                Anchor = go,
+                Pm = pm,
+                BlueprintField = blueprintField,
+                Cts = new CancellationTokenSource(),
+                TicksLeft = UploadTicksBeforeBuild,
+            };
+
+            RegisterUpload(job);
+            RememberUploadInSession(job.Id, UploadRunningRecord(job));
+            Debug.Log($"[UnityAgent] VRChat avatar upload {job.Id} starting for '{job.Subject}' " +
+                      $"({(isNew ? "new" : "update " + blueprintId)}, visibility {finalStatus}).");
+            EnsureUploadDriver();
+
+            var sb = new StringBuilder();
+            sb.AppendLine($"jobId: {job.Id}");
+            sb.AppendLine($"avatar: {job.Subject}");
+            sb.AppendLine($"kind: {(isNew ? "new" : $"update ({blueprintId})")}");
+            sb.AppendLine($"visibility: {finalStatus}");
+            sb.AppendLine("state: starting (the SDK build begins a few editor ticks after this reply)");
+            if (note != null) sb.AppendLine($"note: {note}");
+            sb.AppendLine($"Poll with GetVRChatAvatarUploadResult(jobId:'{job.Id}', waitSeconds:50) until state is succeeded, failed or lost.");
+            sb.AppendLine("Do NOT call UploadVRChatAvatar again to retry: while this upload runs it returns this jobId instead of starting a second upload.");
+            sb.Append("The SDK holds the main thread during the build; GetVRChatAvatarUploadResult and GetEditorState keep answering.");
+            yield return sb.ToString();
+        }
+
+        [AgentTool(@"Read the outcome of an UploadVRChatAvatar job.
+
+state: starting / building / uploading / running / finishing / cancelling / succeeded / failed / lost.
+  starting..cancelling  still running: call again. Reports elapsed time, the SDK's build and upload
+                        state, its latest build progress message and upload status. If a modal window
+                        is up it is named here, because a dialog waiting for an answer (the SDK's
+                        copyright agreement, a validation question) stops the upload.
+  succeeded             the same summary UploadVRChatAvatar used to return, and the blueprintId.
+  failed                the SDK's error. Check GetVRChatContentInfo before uploading again.
+  lost                  a domain reload interrupted the upload; the avatar may or may not have been
+                        uploaded. Check ListVRChatUploadedContent / GetVRChatContentInfo first.
+
+This is answered off the main thread, so it works while the SDK build holds the main thread.
+
+waitSeconds: wait up to this long for the upload to finish before answering (default 0 = answer now).
+  Capped at 50 s: MCP clients commonly give up on a call after 60 s, and a reply that arrives later is
+  thrown away. A build plus upload usually takes minutes, so call again with waitSeconds:50 until the
+  state is succeeded, failed or lost. A capped value is reported on a 'note:' line.
+jobId: omit for the most recent avatar upload.
+
+After a domain reload the in-memory job is gone. The answer then comes from the editor-session
+record: the recorded outcome if the upload had finished, or state 'lost' if the reload interrupted it.",
+            Category = "VRChat Publishing")]
+        public static IEnumerator GetVRChatAvatarUploadResult(string jobId = "", int waitSeconds = 0)
+            => ReadUploadResult(jobId, waitSeconds, world: false);
+
+        [AgentTool(@"Read the outcome of an UploadVRChatWorld job.
+
+state: starting / building / uploading / running / finishing / cancelling / succeeded / failed / lost.
+  starting..cancelling  still running: call again. Reports elapsed time, the SDK's build and upload
+                        state, its latest build progress message and upload status. If a modal window
+                        is up it is named here, because a dialog waiting for an answer (the SDK's
+                        copyright agreement, a validation question) stops the upload. 'finishing'
+                        also covers the Community Labs submission / unpublish that follows the upload.
+  succeeded             the same summary UploadVRChatWorld used to return, and the world ID.
+  failed                the SDK's error. Check GetVRChatContentInfo before uploading again.
+  lost                  a domain reload interrupted the upload; the world may or may not have been
+                        uploaded. Check ListVRChatUploadedContent('worlds') / GetVRChatContentInfo first.
+
+This is answered off the main thread, so it works while the SDK build holds the main thread.
+
+waitSeconds: wait up to this long for the upload to finish before answering (default 0 = answer now).
+  Capped at 50 s: MCP clients commonly give up on a call after 60 s, and a reply that arrives later is
+  thrown away. A build plus upload usually takes minutes, so call again with waitSeconds:50 until the
+  state is succeeded, failed or lost. A capped value is reported on a 'note:' line.
+jobId: omit for the most recent world upload.
+
+After a domain reload the in-memory job is gone. The answer then comes from the editor-session
+record: the recorded outcome if the upload had finished, or state 'lost' if the reload interrupted it.",
+            Category = "VRChat Publishing")]
+        public static IEnumerator GetVRChatWorldUploadResult(string jobId = "", int waitSeconds = 0)
+            => ReadUploadResult(jobId, waitSeconds, world: true);
+
+        /// <summary>The main-thread path of both result tools (the MCP path is MatchUploadOffMainThread).</summary>
+        private static IEnumerator ReadUploadResult(string jobId, int waitSeconds, bool world)
+        {
+            var job = FindUploadJob(jobId, world);
+            if (job == null)
+            {
+                yield return DescribeUploadFromSession(jobId, world);
+                yield break;
+            }
+
+            int wait = EditorStateTools.ClampClientWait(waitSeconds, "waitSeconds", UploadContinueHint(job.IsWorld), out string note);
+            double deadline = EditorApplication.timeSinceStartup + wait;
+            while (true)
+            {
+                // Don't leave a finished task for the driver's next tick when the answer is wanted now.
+                // A world job with a visibility change still has API calls to make; the driver does those.
+                if (!IsUploadFinished(job) && UploadTaskCompleted(job) && !job.HasPostStep) FinishUpload(job, null);
+                if (IsUploadFinished(job) || EditorApplication.timeSinceStartup >= deadline) break;
+                yield return null;
+            }
+            string text = DescribeUpload(job);
+            yield return note == null ? text : text + "\n" + note;
         }
 
         [AgentTool("Build and publish the currently open world scene to VRChat. Worlds always upload as PRIVATE first (VRChat rule); " +
@@ -420,7 +593,10 @@ namespace AjisaiFlow.UnityAgent.Editor.Tools
             "tags: comma separated; plain words get the author_tag_ prefix. capacity: 0 keeps the current/default value. " +
             "Requires com.vrchat.worlds, a scene containing exactly one VRC_SceneDescriptor/PipelineManager, and a logged-in SDK session. " +
             "Refuses to run in batch mode (the consent dialogs cannot be shown there). " +
-            "Runs a full scene build plus upload — can take several minutes.",
+            "Starts the build+upload as a job and returns a jobId at once; read the outcome with GetVRChatWorldUploadResult(jobId, waitSeconds:50), " +
+            "calling again until succeeded, failed or lost. " +
+            "Only one VRChat upload (avatar or world) at a time: a call while one runs returns the running jobId and starts nothing. " +
+            "timeoutSeconds bounds the whole build+upload (60..7200), not this call.",
             Category = "VRChat Publishing", Risk = ToolRisk.Dangerous)]
         public static IEnumerator UploadVRChatWorld(
             string contentName = "",
@@ -432,6 +608,22 @@ namespace AjisaiFlow.UnityAgent.Editor.Tools
             bool confirmPublic = false,
             int timeoutSeconds = 1800)
         {
+            // Single flight first (#33), as UploadVRChatAvatar: a caller whose previous call was
+            // abandoned by its MCP client must get the running job back, never a second upload.
+            var running = FindRunningUpload();
+            if (running != null)
+            {
+                yield return DescribeAlreadyRunning(running, null, requestedWorld: true);
+                yield break;
+            }
+            string buildTest = VRChatBuildTestTools.DescribeRunningForEditorState();
+            if (buildTest != null)
+            {
+                yield return $"Error: a VRChat Build & Test is running ({buildTest}). " +
+                             "Wait for GetVRChatBuildTestResult to report it finished, then upload.";
+                yield break;
+            }
+
             string interactive = RequireInteractiveSession();
             if (interactive != null) { yield return interactive; yield break; }
 
@@ -524,8 +716,11 @@ namespace AjisaiFlow.UnityAgent.Editor.Tools
             }
             else
             {
+                // Bounded tighter than other API calls so this start call stays inside the MCP
+                // client's patience (#33).
                 var fetch = new TaskResult();
-                var fetchDrive = InvokeApiTask("GetWorld", new object[] { blueprintId, true, CancellationToken.None }, fetch);
+                var fetchDrive = InvokeApiTask("GetWorld", new object[] { blueprintId, true, CancellationToken.None }, fetch,
+                    UploadStartApiTimeoutSeconds);
                 while (fetchDrive.MoveNext()) yield return fetchDrive.Current;
                 if (fetch.Error != null)
                 {
@@ -546,23 +741,35 @@ namespace AjisaiFlow.UnityAgent.Editor.Tools
             // Worlds cannot be made public through the upload itself — public means
             // submitting to Community Labs via a separate endpoint after the upload.
             bool wantPublic = visibility == "public" && previousStatus != "public";
+            bool wantUnpublish = visibility == "private" && previousStatus == "public";
             if (wantPublic)
             {
+                // Consent belongs to the request that asked for it: the dialog stays in this call,
+                // and no job exists unless the human approved.
                 string gateError = GatePublicRelease("world", GetProp(worldData, "Name") as string ?? "(world)", confirmPublic);
                 if (gateError != null) { yield return gateError; yield break; }
             }
 
             string openError = EnsureControlPanelOpen();
             if (openError != null) { yield return openError; yield break; }
-            yield return null;
 
-            object builder;
+            // The panel registers its builders while building its UI, one tick after GetWindow at
+            // the earliest and a few more on a cold open (same wait as UploadVRChatAvatar).
+            object builder = null;
             string builderError = null;
-            try { builder = GetSdkBuilder(builderInterface, out builderError); }
-            catch (Exception e) { builder = null; builderError = $"Error: TryGetBuilder failed: {Describe(e)}"; }
+            var waitForBuilder = System.Diagnostics.Stopwatch.StartNew();
+            while (true)
+            {
+                yield return null;
+                try { builder = GetSdkBuilder(builderInterface, out builderError); }
+                catch (Exception e) { builder = null; builderError = $"Error: TryGetBuilder failed: {Describe(e)}"; }
+                if (builder != null || waitForBuilder.Elapsed.TotalSeconds > 5) break;
+            }
             if (builder == null)
             {
-                yield return builderError ?? "Error: Could not acquire the VRChat world builder from the SDK Control Panel.";
+                yield return (builderError ?? "Error: Could not acquire the VRChat world builder from the SDK Control Panel.") +
+                             "\nThe SDK creates its world builder on the panel's Builder tab, and only while logged in. " +
+                             "Run CheckVRChatAuthentication (it can restore a saved session), then retry.";
                 yield break;
             }
 
@@ -579,89 +786,95 @@ namespace AjisaiFlow.UnityAgent.Editor.Tools
                     break;
                 }
             }
-            if (buildAndUpload == null)
+            if (buildAndUpload == null || !typeof(Task).IsAssignableFrom(buildAndUpload.ReturnType))
             {
                 yield return "Error: IVRCSdkWorldBuilderApi.BuildAndUpload(VRCWorld, string, CancellationToken) not found (VRChat SDK version mismatch?).";
                 yield break;
             }
 
-            var progress = new UploadProgressTracker();
-            var cts = new CancellationTokenSource();
-            var result = new TaskResult();
-            bool finished = false;
-            // Same abandonment-safety pattern as UploadVRChatAvatar (see comment there).
-            try
+            // The SDK's own state is the only sign of a build/upload this tool did not start.
+            var buildStateProp = builder.GetType().GetProperty("BuildState");
+            var uploadStateProp = builder.GetType().GetProperty("UploadState");
+            string sdkBuildState = SafePropToString(buildStateProp, builder);
+            string sdkUploadState = SafePropToString(uploadStateProp, builder);
+            if (sdkBuildState == "Building" || sdkUploadState == "Uploading")
             {
-                progress.Attach(builder);
-
-                Task task = null;
-                try
-                {
-                    task = (Task)buildAndUpload.Invoke(builder, new object[] { worldData, resolvedThumbnail, cts.Token });
-                }
-                catch (Exception e)
-                {
-                    result.Error = $"Error: BuildAndUpload failed to start: {Describe(e)}";
-                }
-
-                if (result.Error == null && task == null)
-                    result.Error = "Error: BuildAndUpload did not return a task.";
-
-                if (result.Error == null)
-                {
-                    ToolProgress.Report(0.02f, "VRChat ワールドアップロード準備中...", "SDK の同意ダイアログが表示された場合は応答してください");
-                    var awaiter = AwaitUploadTask(task, cts, Mathf.Clamp(timeoutSeconds, 60, 7200), builder, progress, result);
-                    while (awaiter.MoveNext()) yield return awaiter.Current;
-                }
-                finished = true;
-            }
-            finally
-            {
-                if (!finished)
-                {
-                    try { cts.Cancel(); } catch { }
-                }
-                progress.Detach();
-                cts.Dispose();
-                ToolProgress.Clear();
-            }
-
-            if (result.Error != null)
-            {
-                yield return result.Error;
+                yield return $"Error: the VRChat SDK is already building/uploading (Control Panel or another tool; BuildState={sdkBuildState}, " +
+                             $"UploadState={sdkUploadState}). Nothing was started. Wait for it to finish, then check " +
+                             "ListVRChatUploadedContent('worlds') / GetVRChatContentInfo before uploading again.";
                 yield break;
             }
 
-            string worldId = blueprintField?.GetValue(pm) as string ?? blueprintId;
-            var summary = new StringBuilder();
-            summary.Append(isNew
-                ? $"Success: NEW world '{GetProp(worldData, "Name")}' uploaded to VRChat as PRIVATE. ID: {worldId}."
-                : $"Success: World '{GetProp(worldData, "Name")}' ({worldId}) updated on VRChat.");
-            summary.Append($" Platform: {EditorUserBuildSettings.activeBuildTarget}.");
+            // This call yielded while it fetched and waited for the builder; another start may
+            // have registered meanwhile.
+            var raced = FindRunningUpload();
+            if (raced != null)
+            {
+                yield return DescribeAlreadyRunning(raced, null, requestedWorld: true);
+                yield break;
+            }
+            buildTest = VRChatBuildTestTools.DescribeRunningForEditorState();
+            if (buildTest != null)
+            {
+                yield return $"Error: a VRChat Build & Test is running ({buildTest}). " +
+                             "Wait for GetVRChatBuildTestResult to report it finished, then upload.";
+                yield break;
+            }
 
-            if (wantPublic)
+            var pmComponent = pm as Component;
+            var scene = pmComponent != null ? pmComponent.gameObject.scene : UnityEngine.SceneManagement.SceneManager.GetActiveScene();
+            string finalStatus = wantPublic ? "private, then submitted to Community Labs (public)"
+                : wantUnpublish ? "private (unpublished after the upload)"
+                : previousStatus ?? "private";
+            var job = new UploadJob
             {
-                var publish = new TaskResult();
-                var publishDrive = PublishWorldAfterUpload(worldId, publish);
-                while (publishDrive.MoveNext()) yield return publishDrive.Current;
-                summary.Append(" " + (publish.Error ?? publish.Value as string));
-            }
-            else if (visibility == "private" && previousStatus == "public")
-            {
-                var unpublish = new TaskResult();
-                var unpublishDrive = InvokeApiTask("UnpublishWorld", new object[] { worldId, CancellationToken.None }, unpublish);
-                while (unpublishDrive.MoveNext()) yield return unpublishDrive.Current;
-                summary.Append(unpublish.Error != null
-                    ? $" Warning: failed to unpublish: {unpublish.Error}"
-                    : " The world was unpublished (back to private).");
-            }
-            yield return summary.ToString();
+                Id = WorldJobPrefix + Guid.NewGuid().ToString("N").Substring(0, 8),
+                IsWorld = true,
+                Subject = string.IsNullOrEmpty(scene.path) ? scene.name : scene.path,
+                ContentName = GetProp(worldData, "Name") as string ?? "(world)",
+                IsNew = isNew,
+                BlueprintIdBefore = blueprintId,
+                FinalStatus = finalStatus,
+                PreviousStatus = previousStatus,
+                StartedUtc = DateTime.UtcNow,
+                TimeoutSeconds = Mathf.Clamp(timeoutSeconds, 60, 7200),
+                PublishAfter = wantPublic,
+                UnpublishAfter = wantUnpublish,
+                Builder = builder,
+                StartSdk = token => (Task)buildAndUpload.Invoke(builder, new object[] { worldData, resolvedThumbnail, token }),
+                BuildStateProp = buildStateProp,
+                UploadStateProp = uploadStateProp,
+                Anchor = pm,
+                Pm = pmComponent,
+                BlueprintField = blueprintField,
+                Cts = new CancellationTokenSource(),
+                TicksLeft = UploadTicksBeforeBuild,
+            };
+
+            RegisterUpload(job);
+            RememberUploadInSession(job.Id, UploadRunningRecord(job));
+            Debug.Log($"[UnityAgent] VRChat world upload {job.Id} starting for '{job.Subject}' " +
+                      $"({(isNew ? "new" : "update " + blueprintId)}, visibility {finalStatus}).");
+            EnsureUploadDriver();
+
+            var sb = new StringBuilder();
+            sb.AppendLine($"jobId: {job.Id}");
+            sb.AppendLine($"world: {job.Subject}");
+            sb.AppendLine($"kind: {(isNew ? "new" : $"update ({blueprintId})")}");
+            sb.AppendLine($"visibility: {finalStatus}");
+            sb.AppendLine("state: starting (the SDK build begins a few editor ticks after this reply)");
+            sb.AppendLine($"Poll with GetVRChatWorldUploadResult(jobId:'{job.Id}', waitSeconds:50) until state is succeeded, failed or lost.");
+            sb.AppendLine("Do NOT call UploadVRChatWorld again to retry: while this upload runs it returns this jobId instead of starting a second upload.");
+            sb.Append("The SDK holds the main thread during the build; GetVRChatWorldUploadResult and GetEditorState keep answering.");
+            yield return sb.ToString();
         }
 
         [AgentTool("Update metadata of already-uploaded VRChat content by ID (avtr_/wrld_) WITHOUT re-uploading: name, description, tags and visibility. " +
             "Making content public requires confirmPublic=true (set only after explicit user approval) plus a native dialog the user must accept. " +
             "For worlds, visibility='public' submits to Community Labs and 'private' unpublishes. " +
-            "Omitted/empty parameters keep their current values. Requires a logged-in VRChat SDK session.",
+            "Omitted/empty parameters keep their current values. Requires a logged-in VRChat SDK session. " +
+            "One call stays under 50 s: if the API is slow it stops before the next change and says what was applied; " +
+            "after a timeout, check GetVRChatContentInfo before calling again.",
             Category = "VRChat Publishing")]
         public static IEnumerator UpdateVRChatContentInfo(
             string contentId,
@@ -696,11 +909,23 @@ namespace AjisaiFlow.UnityAgent.Editor.Tools
             string guard = RequireSdkAndLogin(out _);
             if (guard != null) { yield return guard; yield break; }
 
+            // Up to four chained API calls (fetch, update, publish check, publish) share one client
+            // budget (#33): a change that would start too late is not started, and a change that
+            // timed out may still have been applied, so the caller checks before retrying.
+            var budget = new CallBudget();
+            const string OutOfTimeBeforeChange = "Error: this call ran out of time before applying the change (MCP clients give up at about 60 s; " +
+                                                 "a slow API or a long wait on the confirmation dialog). Nothing was changed. Call UpdateVRChatContentInfo again.";
+            string timedOutChange = $"The change may still have been applied: check GetVRChatContentInfo(contentId:'{contentId}') before calling UpdateVRChatContentInfo again.";
+
             var fetch = new TaskResult();
             var fetchDrive = InvokeApiTask(isAvatar ? "GetAvatar" : "GetWorld",
-                new object[] { contentId, true, CancellationToken.None }, fetch);
+                new object[] { contentId, true, CancellationToken.None }, fetch, budget.NextCallSeconds);
             while (fetchDrive.MoveNext()) yield return fetchDrive.Current;
-            if (fetch.Error != null) { yield return fetch.Error; yield break; }
+            if (fetch.Error != null)
+            {
+                yield return fetch.TimedOut ? fetch.Error + " Nothing was changed. Call UpdateVRChatContentInfo again." : fetch.Error;
+                yield break;
+            }
 
             object data = fetch.Value;
             string previousStatus = GetProp(data, "ReleaseStatus") as string;
@@ -722,10 +947,12 @@ namespace AjisaiFlow.UnityAgent.Editor.Tools
                     if (gateError != null) { yield return gateError; yield break; }
                 }
 
+                if (budget.Exhausted) { yield return OutOfTimeBeforeChange; yield break; }
                 var update = new TaskResult();
-                var updateDrive = InvokeApiTask("UpdateAvatarInfo", new object[] { contentId, data, CancellationToken.None }, update);
+                var updateDrive = InvokeApiTask("UpdateAvatarInfo", new object[] { contentId, data, CancellationToken.None }, update,
+                    budget.NextCallSeconds);
                 while (updateDrive.MoveNext()) yield return updateDrive.Current;
-                if (update.Error != null) { yield return update.Error; yield break; }
+                if (update.Error != null) { yield return update.TimedOut ? update.Error + " " + timedOutChange : update.Error; yield break; }
 
                 summary.Append($"Success: Avatar '{GetProp(update.Value, "Name")}' ({contentId}) updated.");
                 summary.Append($" Visibility: {GetProp(update.Value, "ReleaseStatus")}.");
@@ -745,10 +972,12 @@ namespace AjisaiFlow.UnityAgent.Editor.Tools
 
                 if (hasInfoChange)
                 {
+                    if (budget.Exhausted) { yield return OutOfTimeBeforeChange; yield break; }
                     var update = new TaskResult();
-                    var updateDrive = InvokeApiTask("UpdateWorldInfo", new object[] { contentId, data, CancellationToken.None }, update);
+                    var updateDrive = InvokeApiTask("UpdateWorldInfo", new object[] { contentId, data, CancellationToken.None }, update,
+                        budget.NextCallSeconds);
                     while (updateDrive.MoveNext()) yield return updateDrive.Current;
-                    if (update.Error != null) { yield return update.Error; yield break; }
+                    if (update.Error != null) { yield return update.TimedOut ? update.Error + " " + timedOutChange : update.Error; yield break; }
                     summary.Append($"Success: World '{GetProp(update.Value, "Name")}' ({contentId}) updated.");
                 }
                 else
@@ -759,14 +988,14 @@ namespace AjisaiFlow.UnityAgent.Editor.Tools
                 if (wantPublic)
                 {
                     var publish = new TaskResult();
-                    var publishDrive = PublishWorldAfterUpload(contentId, publish);
+                    var publishDrive = PublishWorldAfterUpload(contentId, publish, budget);
                     while (publishDrive.MoveNext()) yield return publishDrive.Current;
                     summary.Append(" " + (publish.Error ?? publish.Value as string));
                 }
                 else if (visibility == "private" && previousStatus == "public")
                 {
                     var unpublish = new TaskResult();
-                    var unpublishDrive = InvokeApiTask("UnpublishWorld", new object[] { contentId, CancellationToken.None }, unpublish);
+                    var unpublishDrive = UnpublishWorld(contentId, unpublish, budget);
                     while (unpublishDrive.MoveNext()) yield return unpublishDrive.Current;
                     summary.Append(unpublish.Error != null
                         ? $" Warning: failed to unpublish: {unpublish.Error}"
@@ -775,6 +1004,697 @@ namespace AjisaiFlow.UnityAgent.Editor.Tools
             }
 
             yield return summary.ToString();
+        }
+
+        // ─── upload jobs (#33) ───
+        //
+        // UploadVRChatAvatar and UploadVRChatWorld used to hold their MCP call open for the whole
+        // build and upload. MCP clients give up on a call at about 60 s, while Unity kept building
+        // and uploading; an agent that read the timeout as a failure and called again uploaded the
+        // same content twice. An upload is now a job, like StartVRChatBuildTest: the start call
+        // returns a jobId before the SDK is called, an EditorApplication.update driver runs it,
+        // GetVRChatAvatarUploadResult / GetVRChatWorldUploadResult read it (off the main thread over
+        // MCP, see ListenerThreadTools), and a second start while one runs (avatar or world) returns
+        // the running jobId instead of uploading again.
+
+        private const int MaxRetainedUploadJobs = 8;
+        /// <summary>Editor ticks between the start call's reply and the SDK call (see VRChatBuildTestTools.TicksBeforeBuild).</summary>
+        private const int UploadTicksBeforeBuild = 4;
+        /// <summary>How long the job waits for the SDK to stop after its timeout cancelled it.</summary>
+        private const int UploadCancelGraceSeconds = 15;
+        /// <summary>The remote record fetch in the start call; shorter than ApiCallTimeoutSeconds so the call stays bounded.</summary>
+        private const int UploadStartApiTimeoutSeconds = 25;
+        private const string AvatarJobPrefix = "avatarupload-";
+        private const string WorldJobPrefix = "worldupload-";
+
+        private static string UploadContinueHint(bool world)
+            => $"Call {ResultToolName(world)} again to keep waiting.";
+
+        private static string ResultToolName(bool world) => world ? "GetVRChatWorldUploadResult" : "GetVRChatAvatarUploadResult";
+        private static string UploadToolName(bool world) => world ? "UploadVRChatWorld" : "UploadVRChatAvatar";
+        private static string KindLabel(bool world) => world ? "world" : "avatar";
+        private static bool IsWorldJobId(string id) => id != null && id.StartsWith(WorldJobPrefix, StringComparison.Ordinal);
+
+        // Statics die with the domain; SessionState does not. Same scheme as VRChatBuildTestTools:
+        // the records are mirrored in memory so they can be read off the main thread.
+        private const string UploadSessionIndexKey = "UnityAgent.VRChatUpload.Ids";
+        private const string UploadSessionKeyPrefix = "UnityAgent.VRChatUpload.Job.";
+        private const string UploadRunningTag = "running";
+        private const string UploadFinalTag = "final";
+
+        private sealed class UploadJob
+        {
+            // Set at start, read-only afterwards.
+            public string Id;
+            public bool IsWorld;
+            /// <summary>Hierarchy path of the avatar, or the world's scene path.</summary>
+            public string Subject;
+            public string ContentName;
+            public bool IsNew;
+            public string BlueprintIdBefore;
+            public string FinalStatus;
+            public string PreviousStatus;
+            public DateTime StartedUtc;
+            public int TimeoutSeconds;
+            public string Note;
+            /// <summary>World only: submit to Community Labs / unpublish once the upload succeeded.</summary>
+            public bool PublishAfter;
+            public bool UnpublishAfter;
+            public bool HasPostStep => PublishAfter || UnpublishAfter;
+            public readonly System.Diagnostics.Stopwatch Clock = new System.Diagnostics.Stopwatch();
+            /// <summary>Its fields are volatile: the SDK's events write them, any thread reads them.</summary>
+            public readonly UploadProgressTracker Progress = new UploadProgressTracker();
+
+            // Main thread only.
+            public object Builder;
+            /// <summary>Calls the SDK's BuildAndUpload with the job's arguments.</summary>
+            public Func<CancellationToken, Task> StartSdk;
+            public PropertyInfo BuildStateProp;
+            public PropertyInfo UploadStateProp;
+            /// <summary>The avatar root, or the world's PipelineManager: gone when the content is.</summary>
+            public UnityEngine.Object Anchor;
+            public Component Pm;
+            public FieldInfo BlueprintField;
+            public CancellationTokenSource Cts;
+            public int TicksLeft;
+            public double Deadline;
+            public double GraceDeadline;   // 0 until the timeout has cancelled the SDK task
+            public IEnumerator PostStep;
+            public TaskResult PostResult;
+            public bool PostStarted;
+
+            // Guarded by _uploadLock: written on the main thread, read from the MCP listener side.
+            public Task Task;              // null until the SDK has been called
+            public string BuildState;
+            public string UploadState;
+            public bool CancelRequested;
+            public bool Finished;
+            public bool Succeeded;
+            public string Failure;
+            public string FinalBlueprintId;
+            public string Summary;
+            public long ElapsedMs;
+        }
+
+        private static readonly object _uploadLock = new object();
+        private static readonly List<UploadJob> _uploadJobs = new List<UploadJob>();                             // oldest first
+        private static readonly List<string> _uploadSessionIds = new List<string>();                             // mirror of SessionState, oldest first
+        private static readonly Dictionary<string, string> _uploadSessionRecords = new Dictionary<string, string>();
+        private static bool _uploadDriverRegistered;                                                             // main thread only
+
+        /// <summary>
+        /// The GetVRChatAvatarUploadResult answer for the MCP listener side. Never needs the main
+        /// thread: a job that is not in memory is looked up in the in-memory mirror of the session
+        /// records. The returned work may wait up to waitSeconds (capped at 50 s), so it has to run
+        /// on a thread that is allowed to block (see ListenerThreadTools).
+        /// </summary>
+        internal static Func<string> MatchAvatarUploadOffMainThread(string jobId, int waitSeconds)
+            => MatchUploadOffMainThread(jobId, waitSeconds, world: false);
+
+        /// <summary>The GetVRChatWorldUploadResult answer for the MCP listener side (see MatchAvatarUploadOffMainThread).</summary>
+        internal static Func<string> MatchWorldUploadOffMainThread(string jobId, int waitSeconds)
+            => MatchUploadOffMainThread(jobId, waitSeconds, world: true);
+
+        private static Func<string> MatchUploadOffMainThread(string jobId, int waitSeconds, bool world)
+        {
+            var job = FindUploadJob(jobId, world);
+            if (job == null)
+                return () => DescribeUploadFromSession(jobId, world);
+
+            int limitMs = EditorStateTools.ClampClientWait(waitSeconds, "waitSeconds", UploadContinueHint(job.IsWorld), out string note) * 1000;
+            return () =>
+            {
+                var waited = System.Diagnostics.Stopwatch.StartNew();
+                while (!IsUploadFinished(job) && waited.ElapsedMilliseconds < limitMs)
+                    Thread.Sleep(250);
+                string text = DescribeUpload(job);
+                return note == null ? text : text + "\n" + note;
+            };
+        }
+
+        /// <summary>One line for GetEditorState while a VRChat upload job (avatar or world) is active, else null. Safe off the main thread.</summary>
+        internal static string DescribeUploadForEditorState()
+        {
+            lock (_uploadLock)
+            {
+                for (int i = _uploadJobs.Count - 1; i >= 0; i--)
+                {
+                    var job = _uploadJobs[i];
+                    if (job.Finished) continue;
+                    string subject = $"{KindLabel(job.IsWorld)} {job.Subject}";
+                    if (job.Task == null) return $"{job.Id} starting for {subject} (the SDK is called within a few editor ticks)";
+                    string progress = job.Progress.LastMessage;
+                    return $"{job.Id} {UploadStateLocked(job)} for {job.Clock.ElapsedMilliseconds / 1000}s ({subject}" +
+                           (progress != null ? $", last progress \"{OneLine(progress)}\")" : ")");
+                }
+            }
+            return null;
+        }
+
+        // ─── upload job table ───
+
+        /// <summary>An explicit id matches a job of either kind; an empty one means the latest job of the given kind.</summary>
+        private static UploadJob FindUploadJob(string jobId, bool world)
+        {
+            string id = (jobId ?? "").Trim();
+            lock (_uploadLock)
+            {
+                if (id.Length == 0)
+                {
+                    for (int i = _uploadJobs.Count - 1; i >= 0; i--)
+                        if (_uploadJobs[i].IsWorld == world) return _uploadJobs[i];
+                    return null;
+                }
+                foreach (var job in _uploadJobs)
+                    if (job.Id == id) return job;
+            }
+            return null;
+        }
+
+        private static UploadJob FindRunningUpload()
+        {
+            lock (_uploadLock)
+            {
+                foreach (var job in _uploadJobs)
+                    if (!job.Finished) return job;
+            }
+            return null;
+        }
+
+        private static bool IsUploadFinished(UploadJob job)
+        {
+            lock (_uploadLock) return job.Finished;
+        }
+
+        private static bool UploadTaskCompleted(UploadJob job)
+        {
+            lock (_uploadLock) return job.Task != null && job.Task.IsCompleted;
+        }
+
+        private static void RegisterUpload(UploadJob job)
+        {
+            lock (_uploadLock)
+            {
+                // Finished jobs only: dropping a running one would strand an upload nobody can observe.
+                while (_uploadJobs.Count >= MaxRetainedUploadJobs)
+                {
+                    int oldest = _uploadJobs.FindIndex(j => j.Finished);
+                    if (oldest < 0) break;
+                    _uploadJobs.RemoveAt(oldest);
+                }
+                _uploadJobs.Add(job);
+            }
+        }
+
+        /// <summary>
+        /// The reply to a start call while an upload runs. Deliberately not "Error:"-prefixed: the
+        /// caller should keep polling the returned jobId, not treat the call as failed and retry.
+        /// Main thread (it resolves the requested avatar / the open scene to compare it).
+        /// </summary>
+        private static string DescribeAlreadyRunning(UploadJob running, string avatarRootName, bool requestedWorld)
+        {
+            string state;
+            long seconds;
+            lock (_uploadLock)
+            {
+                state = running.Task == null ? "starting" : UploadStateLocked(running);
+                seconds = running.Clock.ElapsedMilliseconds / 1000;
+            }
+            string runningKind = KindLabel(running.IsWorld);
+            var sb = new StringBuilder();
+            sb.AppendLine($"jobId: {running.Id}");
+            sb.AppendLine($"started: false — a VRChat {runningKind} upload is already running ({runningKind} {running.Subject}, {seconds}s so far, state {state}). " +
+                          "No second upload was started.");
+            if (running.IsWorld != requestedWorld)
+            {
+                sb.AppendLine($"Only one VRChat upload runs at a time. Start the {KindLabel(requestedWorld)} upload after this one finishes.");
+            }
+            else if (!requestedWorld)
+            {
+                GameObject requested = null;
+                try { requested = MeshAnalysisTools.FindGameObject(avatarRootName); }
+                catch { }
+                string requestedPath = requested != null ? AvatarAnatomyTools.GetHierarchyPathInternal(requested) : null;
+                if (requestedPath != running.Subject)
+                    sb.AppendLine($"The requested avatar '{avatarRootName}' is not the one being uploaded. Start it after this upload finishes.");
+            }
+            else
+            {
+                var scene = UnityEngine.SceneManagement.SceneManager.GetActiveScene();
+                string open = string.IsNullOrEmpty(scene.path) ? scene.name : scene.path;
+                if (open != running.Subject)
+                    sb.AppendLine($"The open scene '{open}' is not the one being uploaded. Upload it after this upload finishes.");
+            }
+            sb.Append($"Poll {ResultToolName(running.IsWorld)}(jobId:'{running.Id}', waitSeconds:50).");
+            return sb.ToString();
+        }
+
+        // ─── upload driver (main thread) ───
+
+        private static void EnsureUploadDriver()
+        {
+            if (_uploadDriverRegistered) return;
+            EditorApplication.update += DriveUploads;
+            _uploadDriverRegistered = true;
+        }
+
+        private static void DriveUploads()
+        {
+            List<UploadJob> active;
+            lock (_uploadLock) active = _uploadJobs.FindAll(j => !j.Finished);
+
+            foreach (var job in active)
+            {
+                try { StepUpload(job); }
+                catch (Exception e)
+                {
+                    try { FinishUpload(job, "the upload driver failed: " + Describe(e)); }
+                    catch (Exception again)
+                    {
+                        // Never leave a job that can neither run nor finish: it would block every later upload.
+                        lock (_uploadLock)
+                        {
+                            job.Failure = "the upload driver failed: " + Describe(e);
+                            job.Finished = true;
+                        }
+                        Debug.LogException(again);
+                    }
+                }
+            }
+
+            bool anyActive;
+            lock (_uploadLock) anyActive = _uploadJobs.Exists(j => !j.Finished);
+            if (!anyActive)
+            {
+                EditorApplication.update -= DriveUploads;
+                _uploadDriverRegistered = false;
+            }
+        }
+
+        private static void StepUpload(UploadJob job)
+        {
+            Task task;
+            lock (_uploadLock) task = job.Task;
+
+            if (task == null)
+            {
+                if (--job.TicksLeft > 0) return;
+                BeginUpload(job);
+                return;
+            }
+
+            SampleUploadStates(job);
+            if (task.IsCompleted)
+            {
+                // A world's visibility change follows a successful upload. Its API calls run here,
+                // a tick at a time, and a failure there is a warning on a successful upload: the
+                // world is on VRChat, so the caller must not upload it again.
+                if (!job.PostStarted && job.HasPostStep && task.Status == TaskStatus.RanToCompletion)
+                {
+                    job.PostStarted = true;
+                    job.PostResult = new TaskResult();
+                    string worldId = CurrentBlueprintId(job);
+                    if (string.IsNullOrWhiteSpace(worldId))
+                        job.PostResult.Error = "Warning: the SDK reported no world ID, so the visibility change was skipped. The world stays private.";
+                    else
+                        job.PostStep = job.PublishAfter
+                            ? PublishWorldAfterUpload(worldId, job.PostResult, null)
+                            : UnpublishWorld(worldId, job.PostResult, null);
+                }
+                if (job.PostStep != null)
+                {
+                    bool more;
+                    try { more = job.PostStep.MoveNext(); }
+                    catch (Exception e)
+                    {
+                        more = false;
+                        job.PostResult.Error = "Warning: changing the world's visibility failed: " + Describe(e);
+                    }
+                    if (more) return;
+                    job.PostStep = null;
+                }
+                FinishUpload(job, null);
+                return;
+            }
+
+            double now = EditorApplication.timeSinceStartup;
+            if (job.GraceDeadline <= 0)
+            {
+                if (now > job.Deadline)
+                {
+                    try { job.Cts?.Cancel(); } catch { }
+                    job.GraceDeadline = now + UploadCancelGraceSeconds;
+                    lock (_uploadLock) job.CancelRequested = true;
+                    Debug.LogWarning($"[UnityAgent] VRChat {KindLabel(job.IsWorld)} upload {job.Id} exceeded {job.TimeoutSeconds}s; cancellation requested.");
+                }
+            }
+            else if (now > job.GraceDeadline)
+            {
+                FinishUpload(job, $"the build & upload did not finish within {job.TimeoutSeconds}s and cancellation was requested; " +
+                                  "the SDK may still complete it. A copyright-agreement or validation dialog may have been waiting for input. " +
+                                  "Check GetVRChatContentInfo / ListVRChatUploadedContent before uploading again.");
+            }
+        }
+
+        private static void BeginUpload(UploadJob job)
+        {
+            // The content may be gone by now (deleted, scene closed); Unity's == covers a destroyed object.
+            if (job.Anchor == null)
+            {
+                FinishUpload(job, job.IsWorld
+                    ? "the world scene was closed before the build began."
+                    : "the avatar was deleted or its scene was closed before the build began.");
+                return;
+            }
+
+            job.Progress.Attach(job.Builder);
+            job.Clock.Start();
+            Task task = null;
+            string startError = null;
+            try
+            {
+                // Returns at the SDK's first await; the build itself runs on later ticks.
+                task = job.StartSdk(job.Cts.Token);
+            }
+            catch (Exception e)
+            {
+                startError = "BuildAndUpload failed to start: " + Describe(e);
+            }
+            if (startError == null && task == null)
+                startError = "BuildAndUpload did not return a task.";
+            if (startError != null)
+            {
+                FinishUpload(job, startError);
+                return;
+            }
+            job.Deadline = EditorApplication.timeSinceStartup + job.TimeoutSeconds;
+            lock (_uploadLock) job.Task = task;
+        }
+
+        private static void SampleUploadStates(UploadJob job)
+        {
+            if (job.Builder == null) return;
+            string build = SafePropToString(job.BuildStateProp, job.Builder);
+            string upload = SafePropToString(job.UploadStateProp, job.Builder);
+            lock (_uploadLock)
+            {
+                job.BuildState = build;
+                job.UploadState = upload;
+            }
+        }
+
+        /// <summary>The blueprint ID on the PipelineManager now (the SDK writes a new one), else the one at start.</summary>
+        private static string CurrentBlueprintId(UploadJob job)
+        {
+            string id = null;
+            try
+            {
+                if (job.Pm != null && job.BlueprintField != null) id = job.BlueprintField.GetValue(job.Pm) as string;
+            }
+            catch { }
+            return string.IsNullOrWhiteSpace(id) ? job.BlueprintIdBefore : id;
+        }
+
+        private static void FinishUpload(UploadJob job, string failureOverride)
+        {
+            if (IsUploadFinished(job)) return;
+
+            SampleUploadStates(job);
+            job.Progress.Detach();
+            job.Clock.Stop();
+
+            Task task;
+            bool cancelRequested;
+            lock (_uploadLock)
+            {
+                task = job.Task;
+                cancelRequested = job.CancelRequested;
+            }
+
+            // A cancel can race the final upload step: a task that still ran to a real outcome
+            // reports that outcome, never "cancelled" (which would make the caller upload again).
+            string failure = failureOverride;
+            if (failure == null && task != null)
+            {
+                if (task.IsFaulted) failure = Describe(task.Exception);
+                else if (task.IsCanceled)
+                    failure = cancelRequested
+                        ? $"the build & upload did not finish within {job.TimeoutSeconds}s and was cancelled. " +
+                          "A copyright-agreement or validation dialog may have been waiting for input."
+                        : "the build & upload was cancelled.";
+            }
+            if (failure == null && task == null) failure = "the SDK was never called.";
+
+            string finalId = CurrentBlueprintId(job);
+
+            string summary = null;
+            if (failure == null)
+            {
+                var sb = new StringBuilder();
+                if (job.IsWorld)
+                {
+                    sb.Append(job.IsNew
+                        ? $"Success: NEW world '{job.ContentName}' uploaded to VRChat as PRIVATE. ID: {finalId}."
+                        : $"Success: World '{job.ContentName}' ({finalId}) updated on VRChat.");
+                    sb.Append($" Platform: {EditorUserBuildSettings.activeBuildTarget}.");
+                    if (job.PostResult != null)
+                    {
+                        if (job.PublishAfter)
+                            sb.Append(" " + (job.PostResult.Error ?? job.PostResult.Value as string));
+                        else if (job.UnpublishAfter)
+                            sb.Append(job.PostResult.Error != null
+                                ? $" Warning: failed to unpublish: {job.PostResult.Error}"
+                                : " The world was unpublished (back to private).");
+                    }
+                }
+                else
+                {
+                    sb.Append(job.IsNew
+                        ? $"Success: NEW avatar '{job.ContentName}' uploaded to VRChat. ID: {finalId}."
+                        : $"Success: Avatar '{job.ContentName}' ({finalId}) updated on VRChat.");
+                    sb.Append($" Visibility: {job.FinalStatus}.");
+                    sb.Append($" Platform: {EditorUserBuildSettings.activeBuildTarget}.");
+                    if (!job.IsNew && job.PreviousStatus == "public" && job.FinalStatus == "public")
+                        sb.Append(" Note: this avatar is PUBLIC — the update is immediately visible to everyone.");
+                }
+                summary = sb.ToString();
+            }
+
+            // A task still running after the grace period may yet touch its token; leave that
+            // source to the collector rather than dispose it under the SDK.
+            if (task == null || task.IsCompleted)
+            {
+                try { job.Cts?.Dispose(); } catch { }
+            }
+            job.Cts = null;
+            job.Builder = null;
+            job.StartSdk = null;
+            job.Anchor = null;
+            job.Pm = null;
+            job.PostStep = null;
+
+            lock (_uploadLock)
+            {
+                job.Succeeded = failure == null;
+                job.Failure = failure;
+                job.FinalBlueprintId = finalId;
+                job.Summary = summary;
+                job.ElapsedMs = job.Clock.ElapsedMilliseconds;
+                job.Finished = true;
+            }
+
+            RememberUploadInSession(job.Id, UploadFinalTag + "\n" + DescribeUpload(job));
+            string kind = KindLabel(job.IsWorld);
+            if (job.Succeeded)
+                Debug.Log($"[UnityAgent] VRChat {kind} upload {job.Id} succeeded after {job.ElapsedMs / 1000.0:F1}s: {summary}");
+            else
+                Debug.LogWarning($"[UnityAgent] VRChat {kind} upload {job.Id} FAILED after {job.ElapsedMs / 1000.0:F1}s ({job.Subject}): {failure}");
+        }
+
+        // ─── upload reporting ───
+
+        /// <summary>Caller holds _uploadLock.</summary>
+        private static string UploadStateLocked(UploadJob job)
+        {
+            if (job.Task == null) return "starting";
+            if (job.Task.IsCompleted) return "finishing";
+            if (job.CancelRequested) return "cancelling";
+            if (job.UploadState == "Uploading") return "uploading";
+            if (job.BuildState == "Building") return "building";
+            return "running";
+        }
+
+        /// <summary>Touches no Unity API, so it serves the listener side as well as the main thread.</summary>
+        private static string DescribeUpload(UploadJob job)
+        {
+            var sb = new StringBuilder();
+            bool finished;
+            string kind = KindLabel(job.IsWorld);
+            lock (_uploadLock)
+            {
+                finished = job.Finished;
+                sb.AppendLine($"jobId: {job.Id}");
+                sb.AppendLine($"{kind}: {job.Subject}");
+                sb.AppendLine($"kind: {(job.IsNew ? "new" : $"update ({job.BlueprintIdBefore})")}");
+                sb.AppendLine($"visibility: {job.FinalStatus}");
+                if (!finished)
+                {
+                    string state = UploadStateLocked(job);
+                    switch (state)
+                    {
+                        case "starting":
+                            sb.AppendLine("state: starting (the SDK build begins within a few editor ticks)");
+                            break;
+                        case "finishing":
+                            sb.AppendLine(job.HasPostStep && job.Task.Status == TaskStatus.RanToCompletion
+                                ? "state: finishing (the upload is done; the world's visibility is being changed, poll again)"
+                                : "state: finishing (the SDK has returned; the outcome is being collected on the main thread, poll again)");
+                            break;
+                        case "cancelling":
+                            sb.AppendLine($"state: cancelling (timeoutSeconds {job.TimeoutSeconds} passed; waiting up to {UploadCancelGraceSeconds}s for the SDK to stop)");
+                            break;
+                        default:
+                            sb.AppendLine($"state: {state}");
+                            break;
+                    }
+                    sb.AppendLine($"elapsedMs: {job.Clock.ElapsedMilliseconds}");
+                    if (job.Task != null)
+                        sb.AppendLine($"sdkBuildState: {job.BuildState ?? "(not sampled yet)"}, sdkUploadState: {job.UploadState ?? "(not sampled yet)"}");
+                    sb.AppendLine($"buildProgress: {QuotedOrNone(job.Progress.BuildStatus)}");
+                    sb.AppendLine($"uploadStatus: {QuotedOrNone(job.Progress.Status)}{PercentSuffix(job.Progress.Percentage)}");
+                    sb.AppendLine($"Still running: call {ResultToolName(job.IsWorld)} again until the state is succeeded, failed or lost. " +
+                                  $"Do NOT call {UploadToolName(job.IsWorld)} again while this runs.");
+                }
+                else
+                {
+                    sb.AppendLine(job.Succeeded ? "state: succeeded" : "state: failed");
+                    sb.AppendLine($"elapsedMs: {job.ElapsedMs}");
+                    if (job.Succeeded)
+                    {
+                        sb.AppendLine($"result: {job.Summary}");
+                        sb.AppendLine($"blueprintId: {job.FinalBlueprintId}");
+                    }
+                    else
+                    {
+                        sb.AppendLine($"error: {job.Failure}");
+                        sb.AppendLine($"buildProgress: {QuotedOrNone(job.Progress.BuildStatus)}");
+                        sb.AppendLine($"uploadStatus: {QuotedOrNone(job.Progress.Status)}{PercentSuffix(job.Progress.Percentage)}");
+                        sb.AppendLine(string.IsNullOrWhiteSpace(job.FinalBlueprintId)
+                            ? $"Before uploading again, check ListVRChatUploadedContent('{kind}s'): part of the upload may have reached VRChat."
+                            : $"Before uploading again, check GetVRChatContentInfo(contentId:'{job.FinalBlueprintId}'): part of the upload may have reached VRChat.");
+                    }
+                }
+                if (job.Note != null) sb.AppendLine($"note: {job.Note}");
+            }
+
+            if (!finished && MainThreadWatchdog.TryGetModalWindow(out string modal, out _))
+                sb.AppendLine($"modalWindow: {modal}. A progress bar is normal during a build; a question dialog (the SDK's copyright agreement, " +
+                              "a validation prompt) stops the upload until answered (AnswerModalDialog(dryRun=true) shows what it says).");
+            return sb.ToString().TrimEnd();
+        }
+
+        /// <summary>For ids that are not in memory. Reads only the in-memory mirror, so any thread may call it.</summary>
+        private static string DescribeUploadFromSession(string jobId, bool world)
+        {
+            string id = (jobId ?? "").Trim();
+            string record = "";
+            var sb = new StringBuilder();
+            lock (_uploadLock)
+            {
+                if (id.Length == 0)
+                {
+                    for (int i = _uploadSessionIds.Count - 1; i >= 0; i--)
+                        if (IsWorldJobId(_uploadSessionIds[i]) == world) { id = _uploadSessionIds[i]; break; }
+                }
+                if (id.Length > 0 && _uploadSessionRecords.TryGetValue(id, out string r)) record = r;
+
+                if (record.Length == 0)
+                {
+                    sb.Append(id.Length == 0
+                        ? $"Error: no {KindLabel(world)} upload has been started in this editor session."
+                        : $"Error: unknown jobId '{id}'. It was not started in this editor session (job ids do not carry over to a new session).");
+                    if (_uploadJobs.Count > 0)
+                    {
+                        sb.Append("\nKnown jobs:");
+                        foreach (var job in _uploadJobs)
+                            sb.Append($"\n  {job.Id}  {(job.Finished ? (job.Succeeded ? "succeeded" : "failed") : "running")}  {KindLabel(job.IsWorld)} {job.Subject}");
+                    }
+                    return sb.ToString();
+                }
+            }
+
+            if (record.StartsWith(UploadFinalTag + "\n", StringComparison.Ordinal))
+                return "(recovered after a domain reload: this is the outcome recorded when the upload finished)\n" +
+                       record.Substring(UploadFinalTag.Length + 1);
+
+            bool isWorld = IsWorldJobId(id);
+            string kind = KindLabel(isWorld);
+            string[] parts = record.Split('\n');
+            string subject = parts.Length > 1 ? parts[1] : "(unknown)";
+            string started = parts.Length > 2 ? parts[2] : "(unknown)";
+            string uploadKind = parts.Length > 3 ? parts[3] : "(unknown)";
+            return $"jobId: {id}\n" +
+                   $"{kind}: {subject}\n" +
+                   $"kind: {uploadKind}\n" +
+                   $"state: lost (a domain reload interrupted the upload, which started at {started} UTC; outcome unknown — the {kind} may or may not have been uploaded. " +
+                   $"Check ListVRChatUploadedContent('{kind}s') / GetVRChatContentInfo before calling {UploadToolName(isWorld)} again)";
+        }
+
+        private static string UploadRunningRecord(UploadJob job)
+            => $"{UploadRunningTag}\n{job.Subject}\n{job.StartedUtc:yyyy-MM-dd HH:mm:ss}\n" +
+               (job.IsNew ? "new" : $"update ({job.BlueprintIdBefore})");
+
+        /// <summary>Main thread only (SessionState). Keeps the in-memory mirror in step.</summary>
+        private static void RememberUploadInSession(string id, string value)
+        {
+            SessionState.SetString(UploadSessionKeyPrefix + id, value);
+            string erase = null;
+            string index;
+            lock (_uploadLock)
+            {
+                _uploadSessionRecords[id] = value;
+                if (!_uploadSessionIds.Contains(id)) _uploadSessionIds.Add(id);
+                if (_uploadSessionIds.Count > MaxRetainedUploadJobs)
+                {
+                    erase = _uploadSessionIds[0];
+                    _uploadSessionIds.RemoveAt(0);
+                    _uploadSessionRecords.Remove(erase);
+                }
+                index = string.Join(",", _uploadSessionIds);
+            }
+            if (erase != null) SessionState.EraseString(UploadSessionKeyPrefix + erase);
+            SessionState.SetString(UploadSessionIndexKey, index);
+        }
+
+        /// <summary>Refills the in-memory mirror from SessionState after every domain load.</summary>
+        [InitializeOnLoadMethod]
+        private static void LoadUploadSessionRecords()
+        {
+            var ids = SessionState.GetString(UploadSessionIndexKey, "").Split(new[] { ',' }, StringSplitOptions.RemoveEmptyEntries);
+            lock (_uploadLock)
+            {
+                _uploadSessionIds.Clear();
+                _uploadSessionRecords.Clear();
+                foreach (string id in ids)
+                {
+                    string record = SessionState.GetString(UploadSessionKeyPrefix + id, "");
+                    if (record.Length == 0) continue;
+                    _uploadSessionIds.Add(id);
+                    _uploadSessionRecords[id] = record;
+                }
+            }
+        }
+
+        private static string QuotedOrNone(string s) => string.IsNullOrEmpty(s) ? "(none yet)" : $"\"{OneLine(s)}\"";
+
+        private static string PercentSuffix(float percentage)
+            => percentage > 0 ? $" ({Math.Min(1f, percentage) * 100f:F0}%)" : "";
+
+        private static string OneLine(string s)
+        {
+            if (string.IsNullOrEmpty(s)) return "";
+            string flat = s.Replace('\r', ' ').Replace('\n', ' ').Trim();
+            return flat.Length <= 200 ? flat : flat.Substring(0, 197) + "...";
         }
 
         // ─── internals: auth ───
@@ -913,45 +1833,56 @@ namespace AjisaiFlow.UnityAgent.Editor.Tools
             public bool TimedOut;
         }
 
+        /// <summary>
+        /// Follows the SDK's build and upload progress events. The events fire on the main thread,
+        /// also while the build holds it, and the fields are volatile so an upload job can be
+        /// described from the MCP listener side (#33).
+        /// </summary>
         private sealed class UploadProgressTracker
         {
             public volatile string Status = "";
-            public float Percentage;
+            public volatile float Percentage;
+            /// <summary>The SDK's latest build progress message (OnSdkBuildProgress).</summary>
+            public volatile string BuildStatus = "";
+            /// <summary>Whichever of the two messages arrived last, or null before any.</summary>
+            public volatile string LastMessage;
             private object _builder;
-            private Delegate _handler;
-            private EventInfo _event;
+            private readonly List<KeyValuePair<EventInfo, Delegate>> _handlers = new List<KeyValuePair<EventInfo, Delegate>>();
 
             public void Attach(object builder)
             {
+                _builder = builder;
+                // OnSdkUploadProgress is EventHandler<(string, float)>, OnSdkBuildProgress EventHandler<string>.
+                // A signature change in a future SDK costs the progress detail, never the upload.
+                TryAttach(builder, "OnSdkUploadProgress",
+                    new EventHandler<(string, float)>((_, e) => { Status = e.Item1; Percentage = e.Item2; LastMessage = e.Item1; }));
+                TryAttach(builder, "OnSdkBuildProgress",
+                    new EventHandler<string>((_, status) => { BuildStatus = status; LastMessage = status; }));
+            }
+
+            private void TryAttach(object builder, string eventName, Delegate handler)
+            {
                 try
                 {
-                    _builder = builder;
-                    _event = builder.GetType().GetEvent("OnSdkUploadProgress");
-                    if (_event == null || _event.EventHandlerType != typeof(EventHandler<(string, float)>))
-                    {
-                        _event = null;
-                        return;
-                    }
-                    _handler = new EventHandler<(string, float)>((_, e) => { Status = e.Item1; Percentage = e.Item2; });
-                    _event.AddEventHandler(builder, _handler);
+                    var ev = builder.GetType().GetEvent(eventName);
+                    if (ev == null || ev.EventHandlerType != handler.GetType()) return;
+                    ev.AddEventHandler(builder, handler);
+                    _handlers.Add(new KeyValuePair<EventInfo, Delegate>(ev, handler));
                 }
-                catch
-                {
-                    _event = null;
-                    _handler = null;
-                }
+                catch { }
             }
 
             public void Detach()
             {
-                try
+                foreach (var h in _handlers)
                 {
-                    if (_event != null && _handler != null && _builder != null)
-                        _event.RemoveEventHandler(_builder, _handler);
+                    try
+                    {
+                        if (_builder != null) h.Key.RemoveEventHandler(_builder, h.Value);
+                    }
+                    catch { }
                 }
-                catch { }
-                _event = null;
-                _handler = null;
+                _handlers.Clear();
                 _builder = null;
             }
         }
@@ -968,61 +1899,12 @@ namespace AjisaiFlow.UnityAgent.Editor.Tools
                 if (EditorApplication.timeSinceStartup > deadline)
                 {
                     result.TimedOut = true;
-                    result.Error = $"Error: VRChat API call timed out after {timeoutSeconds}s.";
+                    result.Error = $"Error: VRChat API call timed out after {timeoutSeconds}s (the request may still complete on VRChat's side).";
                     yield break;
                 }
                 yield return null;
             }
             FinishTask(task, result);
-        }
-
-        private static IEnumerator AwaitUploadTask(Task task, CancellationTokenSource cts, int timeoutSeconds,
-            object builder, UploadProgressTracker progress, TaskResult result)
-        {
-            double deadline = EditorApplication.timeSinceStartup + timeoutSeconds;
-            var buildStateProp = builder.GetType().GetProperty("BuildState");
-            var uploadStateProp = builder.GetType().GetProperty("UploadState");
-
-            while (!task.IsCompleted)
-            {
-                if (EditorApplication.timeSinceStartup > deadline)
-                {
-                    try { cts.Cancel(); } catch { }
-                    double grace = EditorApplication.timeSinceStartup + 15;
-                    while (!task.IsCompleted && EditorApplication.timeSinceStartup < grace)
-                        yield return null;
-                    // The cancel can race with the final upload step: if the task still ran to
-                    // an actual outcome during the grace period, report that real outcome
-                    // instead of a misleading timeout (a "cancelled" report after a completed
-                    // upload would make the caller re-upload).
-                    if (task.IsCompleted && !task.IsCanceled)
-                    {
-                        FinishTask(task, result);
-                        yield break;
-                    }
-                    result.TimedOut = true;
-                    result.Error = $"Error: Build & upload did not finish within {timeoutSeconds}s and was cancelled. " +
-                                   "A copyright-agreement or validation dialog may have been waiting for input.";
-                    yield break;
-                }
-
-                string uploadState = SafePropToString(uploadStateProp, builder);
-                string buildState = SafePropToString(buildStateProp, builder);
-                if (uploadState == "Uploading")
-                    ToolProgress.Report(0.5f + Mathf.Clamp01(progress.Percentage) * 0.5f, "VRChat にアップロード中...",
-                        string.IsNullOrEmpty(progress.Status) ? null : progress.Status);
-                else if (buildState == "Building")
-                    ToolProgress.Report(0.25f, "VRChat コンテンツをビルド中...", "NDMF/SDK ビルド実行中");
-                yield return null;
-            }
-
-            if (task.IsFaulted)
-            {
-                result.Error = "Error: " + Describe(task.Exception);
-                yield break;
-            }
-            if (task.IsCanceled)
-                result.Error = "Error: Build & upload was cancelled.";
         }
 
         private static void FinishTask(Task task, TaskResult result)
@@ -1049,6 +1931,10 @@ namespace AjisaiFlow.UnityAgent.Editor.Tools
 
         /// <summary>Invoke a public static VRCApi method (matched by name + arity) and await its Task.</summary>
         private static IEnumerator InvokeApiTask(string methodName, object[] args, TaskResult result)
+            => InvokeApiTask(methodName, args, result, ApiCallTimeoutSeconds);
+
+        /// <summary>As above, with its own wait limit (the upload start calls and CallBudget keep it short, #33).</summary>
+        private static IEnumerator InvokeApiTask(string methodName, object[] args, TaskResult result, int timeoutSeconds)
         {
             Task task = null;
             try
@@ -1067,12 +1953,12 @@ namespace AjisaiFlow.UnityAgent.Editor.Tools
             }
             if (result.Error != null || task == null) yield break;
 
-            var wait = AwaitTask(task, ApiCallTimeoutSeconds, result);
+            var wait = AwaitTask(task, timeoutSeconds, result);
             while (wait.MoveNext()) yield return wait.Current;
         }
 
         /// <summary>GET /avatars or /worlds with user=me + releaseStatus=all (Content Manager query).</summary>
-        private static IEnumerator FetchContentList(string endpoint, string itemTypeName, int count, int offset, TaskResult result)
+        private static IEnumerator FetchContentList(string endpoint, string itemTypeName, int count, int offset, TaskResult result, int timeoutSeconds)
         {
             Task task = null;
             try
@@ -1113,14 +1999,25 @@ namespace AjisaiFlow.UnityAgent.Editor.Tools
             }
             if (result.Error != null || task == null) yield break;
 
-            var wait = AwaitTask(task, ApiCallTimeoutSeconds, result);
+            var wait = AwaitTask(task, timeoutSeconds, result);
             while (wait.MoveNext()) yield return wait.Current;
         }
 
-        private static IEnumerator PublishWorldAfterUpload(string worldId, TaskResult outcome)
+        /// <summary>
+        /// Submits a world to Community Labs. <paramref name="budget"/> is the calling tool's client
+        /// budget (null in an upload job, which no client waits on).
+        /// </summary>
+        private static IEnumerator PublishWorldAfterUpload(string worldId, TaskResult outcome, CallBudget budget)
         {
+            if (budget != null && budget.Exhausted)
+            {
+                outcome.Error = "Warning: this call ran out of time before submitting the world to Community Labs (MCP clients give up at about 60 s), " +
+                                "so the world stays private. Call UpdateVRChatContentInfo again with only visibility='public' to submit it.";
+                yield break;
+            }
             var can = new TaskResult();
-            var canDrive = InvokeApiTask("GetCanPublishWorld", new object[] { worldId, CancellationToken.None }, can);
+            var canDrive = InvokeApiTask("GetCanPublishWorld", new object[] { worldId, CancellationToken.None }, can,
+                budget?.NextCallSeconds ?? ApiCallTimeoutSeconds);
             while (canDrive.MoveNext()) yield return canDrive.Current;
             if (can.Error != null)
             {
@@ -1133,13 +2030,60 @@ namespace AjisaiFlow.UnityAgent.Editor.Tools
                 yield break;
             }
 
+            if (budget != null && budget.Exhausted)
+            {
+                outcome.Error = "Warning: this call ran out of time before submitting the world to Community Labs (MCP clients give up at about 60 s), " +
+                                "so the world stays private. Call UpdateVRChatContentInfo again with only visibility='public' to submit it.";
+                yield break;
+            }
             var publish = new TaskResult();
-            var publishDrive = InvokeApiTask("PublishWorld", new object[] { worldId, CancellationToken.None }, publish);
+            var publishDrive = InvokeApiTask("PublishWorld", new object[] { worldId, CancellationToken.None }, publish,
+                budget?.NextCallSeconds ?? ApiCallTimeoutSeconds);
             while (publishDrive.MoveNext()) yield return publishDrive.Current;
-            if (publish.Error != null)
+            if (publish.TimedOut)
+                outcome.Error = $"Warning: publish to Community Labs did not answer in time: {publish.Error} " +
+                                "Check GetVRChatContentInfo before submitting again.";
+            else if (publish.Error != null)
                 outcome.Error = $"Warning: publish to Community Labs failed: {publish.Error} The world stays private.";
             else
                 outcome.Value = "The world was submitted to Community Labs (public).";
+        }
+
+        /// <summary>Takes a world out of Community Labs / public. Error is the bare reason; callers word the warning.</summary>
+        private static IEnumerator UnpublishWorld(string worldId, TaskResult outcome, CallBudget budget)
+        {
+            if (budget != null && budget.Exhausted)
+            {
+                outcome.Error = "this call ran out of time before unpublishing (MCP clients give up at about 60 s). " +
+                                "Call UpdateVRChatContentInfo again with only visibility='private' to unpublish.";
+                yield break;
+            }
+            var unpublish = new TaskResult();
+            var drive = InvokeApiTask("UnpublishWorld", new object[] { worldId, CancellationToken.None }, unpublish,
+                budget?.NextCallSeconds ?? ApiCallTimeoutSeconds);
+            while (drive.MoveNext()) yield return drive.Current;
+            if (unpublish.TimedOut)
+                outcome.Error = unpublish.Error + " Check GetVRChatContentInfo before unpublishing again.";
+            else
+                outcome.Error = unpublish.Error;
+        }
+
+        /// <summary>
+        /// The time one tool call has left for VRChat API calls (#33). MCP clients give up on a call
+        /// at about 60 s, so a tool that chains several API calls hands each one only what is left of
+        /// <see cref="EditorStateTools.MaxClientWaitSeconds"/>, counted from the tool's start (a
+        /// consent dialog the human answers in between counts too), and never more than
+        /// <see cref="ApiCallTimeoutSeconds"/>.
+        /// </summary>
+        private sealed class CallBudget
+        {
+            private readonly System.Diagnostics.Stopwatch _clock = System.Diagnostics.Stopwatch.StartNew();
+
+            public int NextCallSeconds
+                => Math.Max(0, Math.Min(ApiCallTimeoutSeconds, (int)(EditorStateTools.MaxClientWaitSeconds - _clock.Elapsed.TotalSeconds)));
+
+            /// <summary>Too little left to start another call that could still answer in time.</summary>
+            public bool Exhausted => NextCallSeconds < MinApiCallSeconds;
         }
 
         // ─── internals: reflection & formatting helpers ───

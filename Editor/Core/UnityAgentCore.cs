@@ -210,6 +210,16 @@ namespace AjisaiFlow.UnityAgent.Editor
             return n;
         }
 
+        /// <summary>
+        /// Prefixes the "Info: 'k' was read as 'p'." lines of a target-alias rebind (#36) to a tool
+        /// result. The user-choice sentinel is compared verbatim later, so it is never prefixed.
+        /// </summary>
+        static string WithAliasInfo(string aliasInfo, string result)
+        {
+            if (string.IsNullOrEmpty(aliasInfo) || result == "__WAITING_USER_CHOICE__") return result;
+            return aliasInfo + "\n\n" + result;
+        }
+
         /// <summary>Unity を変更したツール実行を変更ログに記録する。</summary>
         private void RecordChange(string toolName, string result, int undoGroups)
         {
@@ -1026,6 +1036,8 @@ namespace AjisaiFlow.UnityAgent.Editor
 
                         var parameterInfos = method.GetParameters();
                         object[] typedArgs = new object[parameterInfos.Length];
+                        // 対象引数の別名を読み替えたときの "Info: ..." 行 (#36)。成功結果の先頭に付ける。
+                        string aliasInfo = null;
 
                         // --- Phase 1: Arg parsing (in try-catch) ---
                         try
@@ -1047,6 +1059,17 @@ namespace AjisaiFlow.UnityAgent.Editor
                                 // Each <arg name="X"> binds to ParameterInfo.Name (case-insensitive),
                                 // mirroring the bracket key=value logic. Values are ALREADY decoded by
                                 // XmlToolCallParser — do NOT run UnquoteAndUnescape on them.
+                                // The MCP binder's legacy aliases and the target-argument alias table
+                                // (goName → gameObjectName etc., #36) apply here too, so chat and MCP
+                                // accept the same names.
+                                var rebound = TargetArgumentAliases.Rebind(method, parameterInfos, match.NamedArgs.Keys, out aliasInfo);
+                                var reboundIndex = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+                                for (int i = 0; i < parameterInfos.Length; i++)
+                                {
+                                    if (rebound.TryGetValue(parameterInfos[i].Name, out string reboundKey))
+                                        reboundIndex[reboundKey] = i;
+                                }
+                                var xmlBoundBy = new string[parameterInfos.Length];
                                 foreach (var kv in match.NamedArgs)
                                 {
                                     int namedIdx = -1;
@@ -1058,6 +1081,19 @@ namespace AjisaiFlow.UnityAgent.Editor
                                             break;
                                         }
                                     }
+                                    if (namedIdx < 0)
+                                    {
+                                        for (int i = 0; i < parameterInfos.Length; i++)
+                                        {
+                                            if (string.Equals(TargetArgumentAliases.LegacyAlias(method, parameterInfos[i].Name), kv.Key, StringComparison.OrdinalIgnoreCase))
+                                            {
+                                                namedIdx = i;
+                                                break;
+                                            }
+                                        }
+                                    }
+                                    if (namedIdx < 0 && reboundIndex.TryGetValue(kv.Key, out int aliasIdx))
+                                        namedIdx = aliasIdx;
 
                                     if (namedIdx < 0)
                                     {
@@ -1066,6 +1102,16 @@ namespace AjisaiFlow.UnityAgent.Editor
                                             $"Error: Unknown parameter '{kv.Key}' for {methodName}. Valid parameter names: {string.Join(", ", parameterInfos.Select(p => p.Name))}"));
                                         goto NextMatch;
                                     }
+
+                                    // A parameter and its alias sent together must not be resolved
+                                    // silently (#36) — same rule as the MCP binder's ResolveArgKey.
+                                    if (xmlBoundBy[namedIdx] != null)
+                                    {
+                                        results.Add(GenerateUsageError(method,
+                                            $"Error: Arguments '{xmlBoundBy[namedIdx]}' and '{kv.Key}' refer to the same parameter. Pass '{parameterInfos[namedIdx].Name}' once."));
+                                        goto NextMatch;
+                                    }
+                                    xmlBoundBy[namedIdx] = kv.Key;
 
                                     try
                                     {
@@ -1332,7 +1378,7 @@ namespace AjisaiFlow.UnityAgent.Editor
                                 _sessionUndoCount += delta;
                                 string resStr = asyncResult ?? "Error: Async tool completed without result.";
                                 if (delta > 0) RecordChange(methodName, resStr, delta);
-                                results.Add(resStr);
+                                results.Add(WithAliasInfo(aliasInfo, resStr));
                                 onStatus?.Invoke($"[Tool Result] {resStr}");
                             }
                             else
@@ -1343,7 +1389,7 @@ namespace AjisaiFlow.UnityAgent.Editor
                                 _sessionUndoCount += delta;
                                 string resStr = rawResult?.ToString() ?? "Success (No return value)";
                                 if (delta > 0) RecordChange(methodName, resStr, delta);
-                                results.Add(resStr);
+                                results.Add(WithAliasInfo(aliasInfo, resStr));
                                 onStatus?.Invoke($"[Tool Result] {resStr}");
                             }
                         }

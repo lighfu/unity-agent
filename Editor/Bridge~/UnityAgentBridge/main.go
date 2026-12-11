@@ -35,6 +35,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"math"
 	"net"
 	"net/http"
 	"net/url"
@@ -60,6 +61,10 @@ const (
 	callTimeout                             = 120 * time.Second // Per-call timeout, matches AgentMCPServer.cs default.
 	maintenanceInterval                     = 30 * time.Second  // How often the watchdog prunes and checks for idleness.
 	defaultHelloTimeout                     = 10 * time.Second  // How long a new connection has to authenticate before it is dropped.
+	unityWriteTimeout                       = 5 * time.Second   // Bound dispatch while holding the routing lock.
+	defaultDetachAckTimeout                 = 2 * time.Second   // How long a timeout/detach reply waits for Unity's detach_ack.
+	maxDetachAfterSeconds                   = 110               // ExecuteUnityTool detachAfterSeconds upper bound (below callTimeout); matches ToolResultRequest.MaxDetachAfterSeconds.
+	clientWaitCapSeconds                    = 50                // GetToolCallResult waitSeconds cap (#33); matches ClientWait.MaxSeconds.
 )
 
 var (
@@ -83,6 +88,7 @@ type pendingCall struct {
 	Response chan callResult // receives when Unity responds, disconnects, or times out
 	Created  time.Time
 	Context  context.Context // MCP request context; nil for internal/test calls
+	Lease    *unityLease     // nil for a call admitted without a reservation
 	// The Unity connection this call was written to, nil while it sits in queueWhenDown.
 	// Lets the connection's cleanup fail exactly the calls that died with it — not the ones
 	// still queued, and not ones already re-dispatched on a newer connection. Guarded by
@@ -91,11 +97,18 @@ type pendingCall struct {
 }
 
 type callResult struct {
-	OK      bool
-	Text    string
-	Error   string
-	ErrCode int
-	Data    string // JSON-RPC error.data: guidance for the caller, never shown on success
+	CallID        string // ledger id of a call that reached Unity (#37); set on timeouts and interruptions
+	CallState     string // its ledger state as Unity acknowledged it, or "unknown"
+	OK            bool
+	Text          string
+	Error         string
+	Reason        string
+	ErrCode       int
+	Data          string // JSON-RPC error.data: guidance for the caller, never shown on success
+	Failure       *toolFailure
+	ImageBase64   string
+	ImageMimeType string
+	LeaseStatus   *unityLeaseStatus
 }
 
 // Error code for a call that was dispatched to Unity and then orphaned by the connection
@@ -121,10 +134,22 @@ type Bridge struct {
 	unityConn      net.Conn // current Unity TCP connection (nil if disconnected)
 	unityWriter    *bufio.Writer
 	pending        map[string]*pendingCall // bridge-id → call
+	abandonedCalls map[string]net.Conn     // sent calls whose HTTP request ended before a result
 	queueWhenDown  []*pendingCall          // calls received while Unity was disconnected
 	mcpClientCount int                     // MCP HTTP requests currently being served (idle-quit guard)
 	lastActivity   time.Time               // last Unity message OR MCP HTTP request; drives the idle quit
 	ownerUnityPID  int                     // authenticated editor process; survives its TCP disconnect during reload
+	lease          *unityLease
+
+	unityStatus           editorStatus // latest status published by the current connection
+	unityStatusAt         time.Time    // when the bridge received that status
+	unityDisconnectReason string       // why the last Unity connection closed
+
+	// How long a tools/call waits before answering -32001, and how long a timeout or detach
+	// reply waits for Unity's detach_ack. Fields so tests can shorten them.
+	callTimeout      time.Duration
+	detachAckTimeout time.Duration
+	detachWaiters    map[string]chan string // call id → waiter for its detach_ack; guarded by mu
 
 	// Atomic counters for diagnostics
 	callsServed atomic.Uint64
@@ -132,10 +157,15 @@ type Bridge struct {
 
 func newBridge(token string) *Bridge {
 	return &Bridge{
-		token:        token,
-		helloTimeout: defaultHelloTimeout,
-		pending:      make(map[string]*pendingCall),
-		lastActivity: time.Now(),
+		token:          token,
+		helloTimeout:   defaultHelloTimeout,
+		pending:        make(map[string]*pendingCall),
+		abandonedCalls: make(map[string]net.Conn),
+		lastActivity:   time.Now(),
+
+		callTimeout:      callTimeout,
+		detachAckTimeout: defaultDetachAckTimeout,
+		detachWaiters:    make(map[string]chan string),
 	}
 }
 
@@ -167,23 +197,44 @@ func newBridge(token string) *Bridge {
 //
 // Bridge → Unity (handshake ack):
 //
-//	{"type":"hello_ack","ok":true}
+//	{"type":"hello_ack","ok":true,"unityStatus":true}
 //	{"type":"hello_ack","ok":false,"error":"bad token"}
+//
+// Bridge → Unity (the caller stopped waiting for a dispatched call, #37):
+//
+//	{"type":"detach","id":"...","reason":"timeout|detached|client_gone","abortIfQueued":true}
+//
+// Unity records it in its call ledger without the main thread and aborts the call only when it
+// is still queued and abortIfQueued is set (a running call cannot be interrupted). It answers:
+//
+//	{"type":"detach_ack","id":"...","state":"running|queued|cancelled_before_start|succeeded|failed|...|unknown"}
+//
+// An older Unity ignores the detach frame; the bridge then reports the state as "unknown".
 type wireMsg struct {
-	Type     string          `json:"type"`
-	Version  string          `json:"version,omitempty"`
-	Token    string          `json:"token,omitempty"`
-	UnityPID int             `json:"unityPid,omitempty"`
-	ID       string          `json:"id,omitempty"`
-	Tool     string          `json:"tool,omitempty"`
-	Args     json.RawMessage `json:"args,omitempty"`
-	OK       bool            `json:"ok,omitempty"`
-	Text     string          `json:"text,omitempty"`
-	Error    string          `json:"error,omitempty"`
-	Message  string          `json:"message,omitempty"`
-	Code     int             `json:"code,omitempty"`
-	Data     string          `json:"data,omitempty"`
-	Reason   string          `json:"reason,omitempty"`
+	Type          string          `json:"type"`
+	Version       string          `json:"version,omitempty"`
+	Token         string          `json:"token,omitempty"`
+	UnityPID      int             `json:"unityPid,omitempty"`
+	ID            string          `json:"id,omitempty"`
+	Tool          string          `json:"tool,omitempty"`
+	Args          json.RawMessage `json:"args,omitempty"`
+	OK            bool            `json:"ok,omitempty"`
+	Text          string          `json:"text,omitempty"`
+	Error         string          `json:"error,omitempty"`
+	Message       string          `json:"message,omitempty"`
+	Code          int             `json:"code,omitempty"`
+	Data          string          `json:"data,omitempty"`
+	Reason        string          `json:"reason,omitempty"`
+	Failure       *toolFailure    `json:"failure,omitempty"`
+	ImageBase64   string          `json:"imageBase64,omitempty"`
+	ImageMimeType string          `json:"imageMimeType,omitempty"`
+	AbortIfQueued bool            `json:"abortIfQueued,omitempty"`
+	State         string          `json:"state,omitempty"`
+
+	UnityStatus     bool   `json:"unityStatus,omitempty"`
+	Status          string `json:"status,omitempty"`
+	MainThreadAgeMS *int   `json:"mainThreadAgeMs,omitempty"`
+	PlayMode        string `json:"playMode,omitempty"`
 }
 
 func (b *Bridge) startUnityTCPServer(addr string) error {
@@ -209,12 +260,22 @@ func (b *Bridge) startUnityTCPServer(addr string) error {
 func (b *Bridge) swapUnityConn(newConn net.Conn, unityPID int) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	if lease := b.lease; lease != nil && unityPID > 0 {
+		if lease.editorPID > 0 && lease.editorPID != unityPID {
+			b.drainLeaseLocked(lease, "A different Unity Editor connected before this call was dispatched.")
+		} else {
+			lease.editorPID = unityPID
+		}
+	}
 	if b.unityConn != nil && b.unityConn != newConn {
 		log.Printf("[bridge] dropping previous Unity connection (new connection arrived)")
 		_ = b.unityConn.Close()
 	}
 	b.unityConn = newConn
 	b.unityWriter = bufio.NewWriter(newConn)
+	b.unityStatus = editorStatus{}
+	b.unityStatusAt = time.Time{}
+	b.unityDisconnectReason = ""
 	// Only an authenticated hello reaches this method. Keep the owner after TCP disconnect:
 	// Unity can spend much longer than idleQuitGrace reloading or wait for focus to reconnect.
 	// A legacy hello without a PID keeps the original connection-based idle behavior.
@@ -231,6 +292,9 @@ func (b *Bridge) releaseUnityOwner(conn net.Conn) {
 	defer b.mu.Unlock()
 	if b.unityConn == conn {
 		b.ownerUnityPID = 0
+		if lease := b.lease; lease != nil {
+			b.drainLeaseLocked(lease, "The reserved Unity Editor shut down its Bridge connection.")
+		}
 	}
 }
 
@@ -246,6 +310,12 @@ func (b *Bridge) handleUnityConn(conn net.Conn) {
 		if b.unityConn == conn {
 			b.unityConn = nil
 			b.unityWriter = nil
+			b.unityStatus = editorStatus{}
+			b.unityStatusAt = time.Time{}
+			b.unityDisconnectReason = shutdownReason
+			if b.unityDisconnectReason == "" {
+				b.unityDisconnectReason = "transport_closed"
+			}
 		}
 		// Reset lastActivity on disconnect so the idle-quit grace period starts fresh from
 		// the moment Unity went away — not from when it first connected. Without this, a
@@ -311,7 +381,7 @@ func (b *Bridge) handleUnityConn(conn net.Conn) {
 			// authenticated and its acknowledgement is on the wire. Otherwise any
 			// local process can connect with a bad token, evict a healthy editor
 			// session, or race a call write with the handshake acknowledgement.
-			if err := b.writeUnityMsg(conn, wireMsg{Type: "hello_ack", OK: true}); err != nil {
+			if err := b.writeUnityMsg(conn, wireMsg{Type: "hello_ack", OK: true, UnityStatus: true}); err != nil {
 				log.Printf("[bridge] failed to acknowledge Unity hello: %v", err)
 				return
 			}
@@ -327,10 +397,19 @@ func (b *Bridge) handleUnityConn(conn net.Conn) {
 		}
 
 		switch msg.Type {
+		case "unity_status":
+			b.noteUnityStatus(conn, editorStatus{
+				Status: msg.Status, MainThreadAgeMS: msg.MainThreadAgeMS, PlayMode: msg.PlayMode, Reason: msg.Reason,
+			})
 		case "result":
-			b.deliverResult(msg.ID, callResult{OK: true, Text: msg.Text})
+			b.deliverResult(conn, msg.ID, callResult{
+				OK: true, Text: msg.Text, Failure: msg.Failure,
+				ImageBase64: msg.ImageBase64, ImageMimeType: msg.ImageMimeType,
+			})
 		case "error":
-			b.deliverResult(msg.ID, callResult{OK: false, Error: msg.Message, ErrCode: msg.Code, Data: msg.Data})
+			b.deliverResult(conn, msg.ID, callResult{OK: false, Error: msg.Message, Reason: msg.Reason, ErrCode: msg.Code, Data: msg.Data, Failure: msg.Failure})
+		case "detach_ack":
+			b.deliverDetachAck(conn, msg.ID, msg.State)
 		case "shutdown":
 			log.Printf("[bridge] unity announced shutdown (reason=%s)", msg.Reason)
 			// Connection will close shortly — the deferred cleanup fails the in-flight
@@ -371,15 +450,17 @@ func (b *Bridge) pruneStaleQueuedCalls(now time.Time) int {
 	kept := b.queueWhenDown[:0]
 	dropped := 0
 	for _, call := range b.queueWhenDown {
-		if age := now.Sub(call.Created); age > callTimeout {
+		if age := now.Sub(call.Created); age > b.callTimeout {
 			delete(b.pending, call.ID)
+			const state = "cancelled_before_start"
 			select {
-			case call.Response <- callResult{OK: false, Error: "Timeout", ErrCode: -32001,
-				Data: fmt.Sprintf("Tool '%s' was queued for longer than %s while Unity was disconnected.", call.Tool, callTimeout)}:
+			case call.Response <- callResult{OK: false, Error: "Timeout", ErrCode: -32001, CallID: call.ID, CallState: state,
+				Data: fmt.Sprintf("Tool '%s' was queued for longer than %s while Unity was disconnected.\ncallId: %s\nstate: %s (%s)",
+					call.Tool, formatCallLimit(b.callTimeout), call.ID, state, explainCallState(state))}:
 			default:
 			}
 			log.Printf("[bridge] dropping stale queued call id=%s tool=%s age=%s (over %s, caller already gave up)",
-				call.ID, call.Tool, age.Round(time.Second), callTimeout)
+				call.ID, call.Tool, age.Round(time.Second), b.callTimeout)
 			dropped++
 			continue
 		}
@@ -408,7 +489,9 @@ func (b *Bridge) flushQueuedCalls() {
 				log.Printf("[bridge] skipping canceled queued call id=%s tool=%s", call.ID, call.Tool)
 				continue
 			}
-			b.deliverResult(call.ID, callResult{OK: false, Error: "dispatch after reconnect failed: " + err.Error(), ErrCode: -32603})
+			if b.cancelPendingCall(call) {
+				call.Response <- callResult{OK: false, Error: "dispatch after reconnect failed: " + err.Error(), ErrCode: -32603}
+			}
 		}
 	}
 }
@@ -418,6 +501,7 @@ func (b *Bridge) flushQueuedCalls() {
 func (b *Bridge) dispatchToUnity(call *pendingCall) error {
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	b.expireLeaseLocked(time.Now())
 	if call.Context != nil {
 		select {
 		case <-call.Context.Done():
@@ -434,25 +518,125 @@ func (b *Bridge) dispatchToUnity(call *pendingCall) error {
 		b.queueWhenDown = append(b.queueWhenDown, call)
 		return nil
 	}
-	msg := wireMsg{Type: "call", ID: call.ID, Tool: call.Tool, Args: call.Args}
+	// Mark before writing: if the write itself fails the caller drops the call from pending
+	// anyway, and marking late would leave a window where the connection dies between the
+	// write and the mark and the call is never failed.
+	call.DispatchedOn = b.unityConn
+	return b.writeUnityFrameLocked(wireMsg{Type: "call", ID: call.ID, Tool: call.Tool, Args: call.Args})
+}
+
+// writeUnityFrameLocked writes one frame to the current Unity connection under b.mu, bounded by
+// unityWriteTimeout. A failed write closes the connection (its cleanup fails what it carried).
+func (b *Bridge) writeUnityFrameLocked(msg wireMsg) error {
+	conn := b.unityConn
+	if conn == nil || b.unityWriter == nil {
+		return errors.New("unity not connected")
+	}
 	bytes, err := json.Marshal(msg)
 	if err != nil {
 		return err
 	}
 	bytes = append(bytes, '\n')
-	// Mark before writing: if the write itself fails the caller drops the call from pending
-	// anyway, and marking late would leave a window where the connection dies between the
-	// write and the mark and the call is never failed.
-	call.DispatchedOn = b.unityConn
-	if _, err := b.unityWriter.Write(bytes); err != nil {
+	if err := conn.SetWriteDeadline(time.Now().Add(unityWriteTimeout)); err != nil {
+		_ = conn.Close()
 		return err
 	}
-	return b.unityWriter.Flush()
+	defer conn.SetWriteDeadline(time.Time{})
+	if _, err := b.unityWriter.Write(bytes); err != nil {
+		_ = conn.Close()
+		return err
+	}
+	if err := b.unityWriter.Flush(); err != nil {
+		_ = conn.Close()
+		return err
+	}
+	return nil
+}
+
+// detachFromUnity tells Unity that the caller stopped waiting for call (#37) and returns the
+// call's ledger state from Unity's detach_ack, waiting up to detachAckTimeout. It never holds
+// b.mu while waiting. With abortIfQueued, Unity drops the call if it has not started yet; a
+// running call keeps running and its result stays readable with GetToolCallResult.
+//
+// The caller must already have removed call from pending (cancelPendingCall). A call that was
+// still in queueWhenDown was dropped by that and never reaches Unity: "cancelled_before_start".
+// With wait=false the frame is fire-and-forget and the result is "".
+func (b *Bridge) detachFromUnity(call *pendingCall, reason string, abortIfQueued bool, wait bool) string {
+	b.mu.Lock()
+	if call.DispatchedOn == nil {
+		b.mu.Unlock()
+		return "cancelled_before_start"
+	}
+	if b.unityConn == nil || b.unityConn != call.DispatchedOn {
+		b.mu.Unlock()
+		return "unknown"
+	}
+	var ack chan string
+	if wait {
+		ack = make(chan string, 1)
+		b.detachWaiters[call.ID] = ack
+	}
+	err := b.writeUnityFrameLocked(wireMsg{Type: "detach", ID: call.ID, Reason: reason, AbortIfQueued: abortIfQueued})
+	if err != nil && wait {
+		delete(b.detachWaiters, call.ID)
+	}
+	b.mu.Unlock()
+	if err != nil {
+		log.Printf("[bridge] detach id=%s reason=%s not sent: %v", call.ID, reason, err)
+		return "unknown"
+	}
+	if !wait {
+		return ""
+	}
+	timer := time.NewTimer(b.detachAckTimeout)
+	defer timer.Stop()
+	select {
+	case state := <-ack:
+		return state
+	case <-timer.C:
+		b.mu.Lock()
+		if b.detachWaiters[call.ID] == ack {
+			delete(b.detachWaiters, call.ID)
+		}
+		b.mu.Unlock()
+		select {
+		case state := <-ack: // acked just as the timer fired
+			return state
+		default:
+		}
+		log.Printf("[bridge] no detach_ack for id=%s within %s (older Unity?)", call.ID, b.detachAckTimeout)
+		return "unknown"
+	}
+}
+
+// deliverDetachAck hands Unity's acknowledged state to the waiting detachFromUnity. A call
+// Unity cancelled before it started will never send a result, so its reservation fence in
+// abandonedCalls is released here instead of waiting for the connection to close.
+func (b *Bridge) deliverDetachAck(conn net.Conn, id, state string) {
+	if state == "" {
+		state = "unknown"
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if ack, ok := b.detachWaiters[id]; ok {
+		delete(b.detachWaiters, id)
+		select {
+		case ack <- state:
+		default:
+		}
+	}
+	if state == "cancelled_before_start" {
+		if previous, abandoned := b.abandonedCalls[id]; abandoned && previous == conn {
+			delete(b.abandonedCalls, id)
+			b.finishLeaseDrainLocked()
+		}
+	}
 }
 
 // cancelPendingCall removes a call from the pending map and, when it has not
 // been sent yet, from the reconnect queue. A call already written to Unity
-// cannot be withdrawn from the wire, so its eventual result is simply dropped.
+// cannot be withdrawn from the wire. Keep its ID as a reservation fence until
+// that connection answers or goes away.
 func (b *Bridge) cancelPendingCall(call *pendingCall) bool {
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -463,6 +647,7 @@ func (b *Bridge) cancelPendingCall(call *pendingCall) bool {
 	}
 	delete(b.pending, call.ID)
 	if call.DispatchedOn != nil {
+		b.abandonedCalls[call.ID] = call.DispatchedOn
 		return true
 	}
 	for i, queued := range b.queueWhenDown {
@@ -474,6 +659,7 @@ func (b *Bridge) cancelPendingCall(call *pendingCall) bool {
 		b.queueWhenDown = b.queueWhenDown[:len(b.queueWhenDown)-1]
 		break
 	}
+	b.finishLeaseDrainLocked()
 	return true
 }
 
@@ -489,6 +675,12 @@ func (b *Bridge) failInterruptedCalls(conn net.Conn, reason string) {
 			delete(b.pending, id)
 		}
 	}
+	for id, connection := range b.abandonedCalls {
+		if connection == conn {
+			delete(b.abandonedCalls, id)
+		}
+	}
+	b.finishLeaseDrainLocked()
 	b.mu.Unlock()
 	if len(interrupted) == 0 {
 		return
@@ -497,27 +689,35 @@ func (b *Bridge) failInterruptedCalls(conn net.Conn, reason string) {
 	now := time.Now()
 	for _, call := range interrupted {
 		age := now.Sub(call.Created).Round(100 * time.Millisecond)
+		// Neutral on purpose: Unity may still finish the call (connection replaced), or abort it
+		// while it was still queued, so the ledger can report any state after reconnecting.
+		ledgerNote := fmt.Sprintf(" callId: %s. After Unity reconnects, read its state with "+
+			"ExecuteUnityTool(name:'GetToolCallResult', arguments:{callId:'%s'}) before re-running it.", call.ID, call.ID)
 		var res callResult
 		if reason == "domain_reload" {
 			res = callResult{
-				OK:      false,
-				ErrCode: errCodeInterrupted,
-				Error:   "Unity reloaded the app domain while this call was running",
+				OK:        false,
+				ErrCode:   errCodeInterrupted,
+				CallID:    call.ID,
+				CallState: "unknown",
+				Error:     "Unity reloaded the app domain while this call was running",
 				Data: fmt.Sprintf("Tool '%s' was interrupted by a domain reload after %s. "+
 					"Unity usually reconnects within ~10 s. Calls made while Unity is disconnected "+
 					"are queued and answered on reconnect, so call CompareAssemblyBaseline / "+
-					"GetConsoleLogs now instead of polling. The interrupted call was NOT re-sent.",
-					call.Tool, age),
+					"GetConsoleLogs now instead of polling. The interrupted call was NOT re-sent.%s",
+					call.Tool, age, ledgerNote),
 			}
 		} else {
 			res = callResult{
-				OK:      false,
-				ErrCode: errCodeInterrupted,
-				Error:   "Unity connection lost while this call was running",
+				OK:        false,
+				ErrCode:   errCodeInterrupted,
+				CallID:    call.ID,
+				CallState: "unknown",
+				Error:     "Unity connection lost while this call was running",
 				Data: fmt.Sprintf("Tool '%s' was interrupted after %s: the Unity connection closed "+
 					"without a shutdown notice, so this was not a planned reload — Unity may have "+
 					"crashed or been killed. The call was NOT re-sent."+
-					"%s", call.Tool, age, reasonSuffix(reason)),
+					"%s%s", call.Tool, age, reasonSuffix(reason), ledgerNote),
 			}
 		}
 		log.Printf("[bridge] failing interrupted call id=%s tool=%s age=%s reason=%q",
@@ -538,11 +738,19 @@ func reasonSuffix(reason string) string {
 	return fmt.Sprintf(" (Unity announced shutdown with reason=%q.)", reason)
 }
 
-func (b *Bridge) deliverResult(id string, result callResult) {
+func (b *Bridge) deliverResult(conn net.Conn, id string, result callResult) {
 	b.mu.Lock()
+	if previous, abandoned := b.abandonedCalls[id]; abandoned && previous == conn {
+		delete(b.abandonedCalls, id)
+		b.finishLeaseDrainLocked()
+		b.mu.Unlock()
+		return
+	}
 	call, ok := b.pending[id]
+	ok = ok && call.DispatchedOn == conn
 	if ok {
 		delete(b.pending, id)
+		b.finishLeaseDrainLocked()
 	}
 	b.mu.Unlock()
 	if !ok {
@@ -580,7 +788,7 @@ type rpcResponse struct {
 type rpcError struct {
 	Code    int    `json:"code"`
 	Message string `json:"message"`
-	Data    string `json:"data,omitempty"`
+	Data    any    `json:"data,omitempty"`
 }
 
 // beginMCPRequest / endMCPRequest bracket one authenticated MCP HTTP request.
@@ -613,7 +821,8 @@ func (b *Bridge) shouldQuitWhenIdle(now time.Time, grace time.Duration, isAlive 
 		return false
 	}
 	b.mu.Lock()
-	idle := b.unityConn == nil && b.mcpClientCount == 0 && now.Sub(b.lastActivity) > grace
+	b.expireLeaseLocked(now)
+	idle := b.unityConn == nil && b.lease == nil && b.mcpClientCount == 0 && now.Sub(b.lastActivity) > grace
 	ownerPID := b.ownerUnityPID
 	b.mu.Unlock()
 	if !idle || (ownerPID > 0 && isAlive(ownerPID)) {
@@ -623,7 +832,7 @@ func (b *Bridge) shouldQuitWhenIdle(now time.Time, grace time.Duration, isAlive 
 	// and idle state before deciding to exit rather than relying on the earlier snapshot.
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	return b.ownerUnityPID == ownerPID && b.unityConn == nil && b.mcpClientCount == 0 && now.Sub(b.lastActivity) > grace
+	return b.ownerUnityPID == ownerPID && b.unityConn == nil && b.lease == nil && b.mcpClientCount == 0 && now.Sub(b.lastActivity) > grace
 }
 
 func (b *Bridge) startMCPHTTPServer(addr string) error {
@@ -665,7 +874,7 @@ func (b *Bridge) handleMCP(w http.ResponseWriter, r *http.Request) {
 	// CORS for local tools
 	applyCORSHeaders(w, r.Header.Get("Origin"))
 	w.Header().Set("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS")
-	w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization, MCP-Protocol-Version, Mcp-Session-Id, Last-Event-ID")
+	w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization, MCP-Protocol-Version, Mcp-Session-Id, Last-Event-ID, "+unityLeaseHeader)
 	w.Header().Set("Access-Control-Expose-Headers", "MCP-Protocol-Version, Mcp-Session-Id")
 
 	if r.Method == http.MethodOptions {
@@ -773,7 +982,7 @@ func (b *Bridge) handleMCP(w http.ResponseWriter, r *http.Request) {
 	case "resources/templates/list":
 		writeJSONRPCResult(w, req.ID, map[string]any{"resourceTemplates": []any{}})
 	case "tools/call":
-		b.handleToolsCallContext(w, req, r.Context())
+		b.handleToolsCallContext(w, req, r.Context(), r.Header.Get(unityLeaseHeader))
 	default:
 		writeJSONRPCError(w, req.ID, -32601, "Method not found", req.Method)
 	}
@@ -933,16 +1142,13 @@ func (b *Bridge) handleInitialize(protocolVersion string) map[string]any {
 	}
 }
 
-// handleToolsList returns the same 4 top-level tools as the InProc server.
-// In P1 we hardcode the schemas; P2 will fetch them from Unity at hello time.
+// handleToolsList advertises the InProc tools and the Bridge's local readiness probe.
 //
-// This list is a duplicate of Handlers.HandleToolsList on the C# side and the two drift silently:
-// tools/call forwards any name straight through to Unity, so a tool missing here still WORKS if the
-// client already knows its name — it is merely undiscoverable in Bridge mode. Anything added there
-// has to be added here too.
+// Editor tool schemas are mirrored from Handlers.HandleToolsList on the C# side. Keep the two
+// lists in sync so MCP clients can discover the tools; Unity calls can also be forwarded by name.
 func (b *Bridge) handleToolsList() map[string]any {
 	return map[string]any{
-		"tools": []any{
+		"tools": append([]any{
 			map[string]any{
 				"name":        "SearchUnityTool",
 				"description": "Search for Unity Editor tools by keyword.",
@@ -968,16 +1174,30 @@ func (b *Bridge) handleToolsList() map[string]any {
 				},
 			},
 			map[string]any{
-				"name":        "ExecuteUnityTool",
-				"description": "Execute a Unity Editor tool by name. Long results return a text snapshot page; continue with ReadUnityToolResultPage(resultId, offset=page.nextOffset). resultOffset/resultLimit/resultMaxChars apply to completed result text, outside arguments.",
+				"name": "ExecuteUnityTool",
+				"description": "Execute a Unity Editor tool by name. Long results return a text snapshot page; continue with ReadUnityToolResultPage(resultId, offset=page.nextOffset). resultOffset/resultLimit/resultMaxChars apply to completed result text, outside arguments. " +
+					"On timeout or detach, the reply carries a callId; read the outcome with ExecuteUnityTool(name='GetToolCallResult', arguments={callId}) before retrying. Calls are never retried automatically.",
 				"inputSchema": map[string]any{
 					"type": "object",
 					"properties": map[string]any{
-						"name":           map[string]any{"type": "string"},
-						"arguments":      map[string]any{"type": "object", "additionalProperties": true},
+						"name": map[string]any{"type": "string"},
+						"arguments": map[string]any{
+							"type":                 "object",
+							"additionalProperties": true,
+							"description": "Parameters as a JSON object. Keys must match the tool's parameter names; common target aliases " +
+								"(gameObjectName/goName/name, avatarRootName/avatarName, titleContains/windowTitleContains) are read as " +
+								"the tool's own name when unambiguous, with an Info line. Example: {\"gameObjectName\":\"MyObject\"}.",
+						},
 						"resultOffset":   map[string]any{"type": "integer", "default": 0, "minimum": 0},
 						"resultLimit":    map[string]any{"type": "integer", "default": 50, "minimum": 1, "maximum": 200},
 						"resultMaxChars": map[string]any{"type": "integer", "default": 8192, "minimum": 1024, "maximum": 32768},
+						"leaseToken":     map[string]any{"type": "string", "description": "Credential from AcquireUnityLease, if a Bridge reservation is active."},
+						"detachAfterSeconds": map[string]any{
+							"type": "integer", "default": 0, "minimum": 0, "maximum": maxDetachAfterSeconds,
+							"description": "0 = wait for completion (up to 120 s). N>0: if the tool has not finished after N seconds, return its callId and state " +
+								"instead of waiting; the call keeps running (a tool holding the main thread cannot be interrupted). " +
+								"Use a value below your client's own timeout, e.g. 45.",
+						},
 					},
 					"required": []any{"name", "arguments"},
 				},
@@ -993,15 +1213,22 @@ func (b *Bridge) handleToolsList() map[string]any {
 					"properties": map[string]any{
 						"detail": map[string]any{
 							"type":        "string",
-							"enum":        []any{"brief", "full"},
+							"enum":        []any{"brief", "full", "connection"},
 							"default":     "brief",
-							"description": "'brief' (default) is a few lines. 'full' adds per-category and per-risk tool counts, package versions, MCP endpoint/bridge state and project render settings.",
+							"description": "'connection' returns JSON with the editor PID, project root, active scene and MCP settings. 'brief' gives a summary, and 'full' adds package versions, tool counts and render settings.",
 						},
 					},
 					"required": []any{},
 				},
 			},
-		},
+			map[string]any{
+				"name": unityConnectionStatusTool,
+				"description": "Check Bridge liveness and Unity readiness, including reconnects, compilation and dialogs. " +
+					"This call responds even while Unity is disconnected. If readiness is dialog_wait, use ExecuteUnityTool " +
+					"with GetEditorState or AnswerModalDialog (dryRun=true) to inspect the dialog.",
+				"inputSchema": map[string]any{"type": "object", "properties": map[string]any{}},
+			},
+		}, unityLeaseTools()...),
 	}
 }
 
@@ -1027,10 +1254,11 @@ func validJSONRPCID(raw json.RawMessage) bool {
 	}
 }
 
-func (b *Bridge) handleToolsCallContext(w http.ResponseWriter, req rpcRequest, ctx context.Context) {
+func (b *Bridge) handleToolsCallContext(w http.ResponseWriter, req rpcRequest, ctx context.Context, headerToken string) {
 	var params struct {
-		Name      string          `json:"name"`
-		Arguments json.RawMessage `json:"arguments"`
+		Name      string                     `json:"name"`
+		Arguments json.RawMessage            `json:"arguments"`
+		Meta      map[string]json.RawMessage `json:"_meta"`
 	}
 	if err := json.Unmarshal(req.Params, &params); err != nil {
 		writeJSONRPCError(w, req.ID, -32602, "Invalid params", err.Error())
@@ -1040,6 +1268,58 @@ func (b *Bridge) handleToolsCallContext(w http.ResponseWriter, req rpcRequest, c
 		writeJSONRPCError(w, req.ID, -32602, "Invalid params", "tool name is required")
 		return
 	}
+	if params.Name == unityConnectionStatusTool {
+		// Unity rejects unknown arguments before running anything; this Bridge-local tool
+		// follows the same rule so a call never silently drops what the caller sent. The
+		// suggestion is Bridge-local: the generic -32602 hint points at DescribeUnityTool, which
+		// does not know this tool and cannot answer when Unity is unreachable.
+		if msg := noArgumentsError(unityConnectionStatusTool, params.Arguments); msg != "" {
+			writeJSONRPCError(w, req.ID, -32602, msg, toolFailure{
+				Kind:        "json_rpc",
+				Tool:        unityConnectionStatusTool,
+				Reason:      msg,
+				Suggestions: []string{"Call GetUnityConnectionStatus with no arguments ({})."},
+			})
+			return
+		}
+		b.writeUnityConnectionStatus(w, req.ID)
+		return
+	}
+	var metaToken string
+	if value, ok := params.Meta[unityLeaseMetaKey]; ok {
+		if err := json.Unmarshal(value, &metaToken); err != nil || metaToken == "" {
+			writeJSONRPCError(w, req.ID, -32602, "Invalid Unity lease credentials", unityLeaseMetaKey+" must be a non-empty string.")
+			return
+		}
+	}
+	var envelopeToken string
+	detachSecs := 0
+	if params.Name == "ExecuteUnityTool" {
+		var err error
+		params.Arguments, envelopeToken, err = takeExecuteLeaseToken(params.Arguments)
+		if err != nil {
+			writeJSONRPCError(w, req.ID, -32602, "Invalid Unity lease credentials", err.Error())
+			return
+		}
+		// detachAfterSeconds is the Bridge's own: it decides when this handler stops waiting,
+		// so it is taken out of the envelope before the call goes to Unity (#37).
+		params.Arguments, detachSecs, err = takeExecuteDetachSeconds(params.Arguments)
+		if err != nil {
+			writeToolCallResult(w, req.ID, callResult{Error: "Invalid params", Reason: err.Error(), ErrCode: -32602, Data: err.Error()},
+				effectiveToolName(params.Name, params.Arguments))
+			return
+		}
+	}
+	token, err := combineLeaseTokens(headerToken, metaToken, envelopeToken)
+	if err != nil {
+		writeJSONRPCError(w, req.ID, -32602, "Invalid Unity lease credentials", err.Error())
+		return
+	}
+	if isUnityLeaseTool(params.Name) {
+		b.handleUnityLeaseTool(w, req.ID, params.Name, params.Arguments, token)
+		return
+	}
+	target := effectiveToolName(params.Name, params.Arguments)
 
 	call := &pendingCall{
 		ID:       generateID(),
@@ -1049,59 +1329,221 @@ func (b *Bridge) handleToolsCallContext(w http.ResponseWriter, req rpcRequest, c
 		Created:  time.Now(),
 		Context:  ctx,
 	}
-	b.mu.Lock()
-	b.pending[call.ID] = call
-	b.mu.Unlock()
-
-	if err := b.dispatchToUnity(call); err != nil {
-		if errors.Is(err, errCallCanceled) {
-			b.cancelPendingCall(call)
-			return
-		}
-		b.mu.Lock()
-		delete(b.pending, call.ID)
-		b.mu.Unlock()
-		writeJSONRPCError(w, req.ID, -32603, "Dispatch failed", err.Error())
+	if denial := b.admitUnityCall(call, token); denial != nil {
+		writeToolCallResult(w, req.ID, *denial, target)
 		return
 	}
 
-	timer := time.NewTimer(callTimeout)
+	if err := b.dispatchToUnity(call); err != nil {
+		if ctx.Err() != nil {
+			b.cancelPendingCall(call)
+			return
+		}
+		if b.cancelPendingCall(call) {
+			writeToolCallResult(w, req.ID, callResult{Error: "Dispatch failed", ErrCode: -32603, Data: err.Error()}, target)
+		} else {
+			select {
+			case res := <-call.Response:
+				writeToolCallResult(w, req.ID, res, target)
+			case <-ctx.Done():
+			}
+		}
+		return
+	}
+
+	timer := time.NewTimer(b.callTimeout)
 	defer timer.Stop()
+	var detachC <-chan time.Time
+	// Unity answers listener-thread targets without a ledger entry, so a detach would leave a
+	// callId that GetToolCallResult cannot find. They return within their own wait cap (50 s),
+	// and InProc never detaches them either.
+	if detachSecs > 0 && !answeredOffMainThread(target) {
+		detachTimer := time.NewTimer(time.Duration(detachSecs) * time.Second)
+		defer detachTimer.Stop()
+		detachC = detachTimer.C
+	}
+
+	// consumeRacedResult answers with a result that won the race against a timer: the
+	// call already left pending, so its answer is on (or about to be on) the channel.
+	consumeRacedResult := func() {
+		select {
+		case res := <-call.Response:
+			writeToolCallResult(w, req.ID, res, target)
+		case <-ctx.Done():
+		}
+	}
 
 	select {
 	case res := <-call.Response:
-		writeToolCallResult(w, req.ID, res)
+		writeToolCallResult(w, req.ID, res, target)
 	case <-ctx.Done():
 		if b.cancelPendingCall(call) {
 			log.Printf("[bridge] canceled call id=%s tool=%s because MCP request ended", call.ID, call.Tool)
+			// Only mark it: a call already in Unity keeps its old fate (it runs). A call still in
+			// queueWhenDown was dropped by cancelPendingCall and is never sent (#26).
+			go b.detachFromUnity(call, "client_gone", false, false)
 		}
 		return
+	case <-detachC:
+		if !b.cancelPendingCall(call) {
+			consumeRacedResult()
+			return
+		}
+		// The caller asked for an early reply. The call is not aborted in Unity; its result goes
+		// to Unity's ledger and the late result frame is dropped here (abandonedCalls).
+		state := b.detachFromUnity(call, "detached", false, true)
+		log.Printf("[bridge] detached call id=%s tool=%s state=%s after %ds", call.ID, call.Tool, state, detachSecs)
+		writeDetachedResult(w, req.ID, target, call.ID, state, detachSecs)
 	case <-timer.C:
 		if !b.cancelPendingCall(call) {
 			// A result may have won the race with the timeout and removed the
 			// call from pending just before the timer fired. Consume it instead
 			// of reporting a false timeout.
-			select {
-			case res := <-call.Response:
-				writeToolCallResult(w, req.ID, res)
-			case <-ctx.Done():
-			}
+			consumeRacedResult()
 			return
 		}
-		writeJSONRPCError(w, req.ID, -32001, "Timeout",
-			fmt.Sprintf("Tool '%s' did not complete within %s.", params.Name, callTimeout))
+		// Stop waiting, and abort the call only if Unity has not started it. No resend.
+		state := b.detachFromUnity(call, "timeout", true, true)
+		writeToolCallResult(w, req.ID, callResult{Error: "Timeout", ErrCode: -32001, CallID: call.ID, CallState: state,
+			Data: timeoutData(target, formatCallLimit(b.callTimeout), call.ID, state)}, target)
 	}
 }
 
-func writeToolCallResult(w http.ResponseWriter, id json.RawMessage, res callResult) {
-	if !res.OK {
-		writeJSONRPCError(w, id, res.ErrCode, res.Error, res.Data)
+// formatCallLimit writes a time limit in milliseconds ("120000ms"), as ToolCallLedger.DescribeTimeout (C#) does.
+func formatCallLimit(limit time.Duration) string {
+	return fmt.Sprintf("%dms", limit.Milliseconds())
+}
+
+// listenerThreadTargets mirrors ListenerThreadTools (C#): the targets Unity answers off the main
+// thread (FastArguments, AnswerModalDialog and the reader). Keep the two lists in step.
+var listenerThreadTargets = map[string]bool{
+	"GetEditorState":              true,
+	"GetUIActionResult":           true,
+	"GetIMGUIInspectionResult":    true,
+	"ListModalAutoAnswers":        true,
+	"AnswerModalDialog":           true,
+	"GetVRChatBuildTestResult":    true,
+	"GetVRChatAvatarUploadResult": true,
+	"GetVRChatWorldUploadResult":  true,
+	"GetJobResult":                true,
+	"GetToolCallResult":           true,
+}
+
+// answeredOffMainThread reports whether Unity answers target on its listener thread. Such a call
+// is never registered in Unity's call ledger, so detachAfterSeconds does not apply to it.
+func answeredOffMainThread(target string) bool {
+	// ToolResultRequest.IsReader matches the reader case-insensitively.
+	return listenerThreadTargets[target] || strings.EqualFold(target, "ReadUnityToolResultPage")
+}
+
+// takeExecuteDetachSeconds removes ExecuteUnityTool's detachAfterSeconds from the envelope and
+// validates it like Unity does: an integer (a whole JSON number) between 0 and
+// maxDetachAfterSeconds. Absent means 0.
+func takeExecuteDetachSeconds(rawArgs json.RawMessage) (json.RawMessage, int, error) {
+	var fields map[string]json.RawMessage
+	if json.Unmarshal(rawArgs, &fields) != nil {
+		return rawArgs, 0, nil
+	}
+	raw, ok := fields["detachAfterSeconds"]
+	if !ok {
+		return rawArgs, 0, nil
+	}
+	invalid := fmt.Errorf("detachAfterSeconds must be an integer between 0 and %d.", maxDetachAfterSeconds)
+	var number float64
+	if err := json.Unmarshal(raw, &number); err != nil || bytes.Equal(bytes.TrimSpace(raw), []byte("null")) ||
+		number != math.Trunc(number) || number < 0 || number > maxDetachAfterSeconds {
+		return nil, 0, invalid
+	}
+	delete(fields, "detachAfterSeconds")
+	args, err := json.Marshal(fields)
+	return args, int(number), err
+}
+
+// explainCallState mirrors ToolCallLedger.Explain (C#): one shared phrase per ledger state.
+func explainCallState(state string) string {
+	switch state {
+	case "running":
+		return "Unity is still executing it; the result will be kept"
+	case "queued":
+		return "it has not started yet and will still run"
+	case "cancelled_before_start":
+		return "it never started and was cancelled; it will not run, so re-running it is safe"
+	case "lost_on_reload":
+		return "a domain reload discarded it"
+	case "succeeded":
+		return "it finished successfully"
+	case "failed":
+		return "it finished with an error"
+	case "timed_out_then_succeeded":
+		return "it finished successfully after the caller stopped waiting"
+	case "timed_out_then_failed":
+		return "it finished with an error after the caller stopped waiting"
+	default:
+		return "the Unity Editor did not report the call's state"
+	}
+}
+
+// timeoutData is the -32001 error data. Identical in shape to ToolCallLedger.DescribeTimeout (C#).
+func timeoutData(target, limit, callID, state string) string {
+	return fmt.Sprintf("Tool '%s' did not complete within %s.\n"+
+		"callId: %s\n"+
+		"state: %s (%s)\n"+
+		"Read the outcome with ExecuteUnityTool(name:'GetToolCallResult', arguments:{callId:'%s'}) before re-running '%s'. "+
+		"The call is not retried automatically.",
+		target, limit, callID, state, explainCallState(state), callID, target)
+}
+
+// detachedText is the early reply to a detached call. Identical to ToolCallLedger.DescribeDetached (C#).
+func detachedText(target, callID, state string, seconds int) string {
+	head := fmt.Sprintf("callId: %s\ntool: %s\nstate: %s (%s)\ndetachedAfterSeconds: %d\n",
+		callID, target, state, explainCallState(state), seconds)
+	if state == "cancelled_before_start" {
+		return head + "Unity was not connected, so the call was still waiting in the Bridge; it was dropped and will not run."
+	}
+	return head + "The call was not cancelled. A tool that holds the Unity main thread cannot be interrupted; detaching only sends this reply early.\n" +
+		fmt.Sprintf("Poll with ExecuteUnityTool(name:'GetToolCallResult', arguments:{callId:'%s', waitSeconds:%d}). ", callID, clientWaitCapSeconds) +
+		fmt.Sprintf("Do not re-run '%s' until it reports a final state.", target)
+}
+
+// writeDetachedResult answers a detached call with its callId and state as an ordinary result.
+// It is an error result only when the call was dropped before it started.
+func writeDetachedResult(w http.ResponseWriter, id json.RawMessage, target, callID, state string, seconds int) {
+	res := callResult{OK: true, Text: detachedText(target, callID, state, seconds), CallID: callID, CallState: state}
+	if state == "cancelled_before_start" {
+		res.Failure = &toolFailure{
+			Kind: "tool", Tool: target, Reason: "The call was dropped before it started; it will not run.",
+			Suggestions: []string{"Check GetUnityConnectionStatus, then run the tool again once Unity is connected."},
+			CallID:      callID, CallState: state,
+		}
+	}
+	writeToolCallResult(w, id, res, target)
+}
+
+func writeToolCallResult(w http.ResponseWriter, id json.RawMessage, res callResult, tool string) {
+	if !res.OK && res.Failure == nil {
+		writeJSONRPCError(w, id, res.ErrCode, res.Error, protocolToolFailure(tool, res))
 		return
 	}
-	writeJSONRPCResult(w, id, map[string]any{
-		"content": []any{map[string]any{"type": "text", "text": res.Text}},
-		"isError": false,
-	})
+	text := res.Text
+	if !res.OK {
+		text = res.Error
+	}
+	content := []any{map[string]any{"type": "text", "text": text}}
+	if res.ImageBase64 != "" {
+		mimeType := res.ImageMimeType
+		if mimeType == "" {
+			mimeType = "image/png"
+		}
+		content = append(content, map[string]any{"type": "image", "data": res.ImageBase64, "mimeType": mimeType})
+	}
+	result := map[string]any{
+		"content": content,
+		"isError": res.Failure != nil,
+	}
+	if res.Failure != nil {
+		result["structuredContent"] = res.Failure
+	}
+	writeJSONRPCResult(w, id, result)
 }
 
 func writeJSONRPCResult(w http.ResponseWriter, id json.RawMessage, result any) {
@@ -1110,7 +1552,7 @@ func writeJSONRPCResult(w http.ResponseWriter, id json.RawMessage, result any) {
 	_ = json.NewEncoder(w).Encode(resp)
 }
 
-func writeJSONRPCError(w http.ResponseWriter, id json.RawMessage, code int, message, data string) {
+func writeJSONRPCError(w http.ResponseWriter, id json.RawMessage, code int, message string, data any) {
 	resp := rpcResponse{
 		JsonRPC: "2.0",
 		ID:      id,

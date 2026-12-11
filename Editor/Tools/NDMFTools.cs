@@ -33,15 +33,98 @@ namespace AjisaiFlow.UnityAgent.Editor.Tools
             var go = FindGO(avatarRootName);
             if (go == null) return $"Error: GameObject '{avatarRootName}' not found.";
 
+            if (!TryGetProvidedParameters(go, out var list, out string error))
+                return error;
+
+            try
+            {
+                var sb = new StringBuilder();
+                var entries = new List<string>();
+                int total = 0;
+                int totalCost = 0;
+
+                foreach (var p in list)
+                {
+                    total++;
+                    totalCost += p.BitUsage;
+
+                    string name = p.Name;
+                    string original = p.OriginalName;
+                    string typeStr = p.TypeName ?? "Untyped";
+                    string nameDisplay = (original != null && original != name) ? $"{name} (orig:{original})" : name;
+                    string defaultStr = p.DefaultValue.HasValue ? p.DefaultValue.Value.ToString("F2") : "(none)";
+                    string flags = string.Join(",",
+                        new[]
+                        {
+                            p.WantSynced ? "Synced" : null,
+                            p.IsAnimatorOnly ? "AnimatorOnly" : null,
+                            p.IsHidden ? "Hidden" : null,
+                            p.Namespace == "PhysBonesPrefix" ? "PhysBonesPrefix" : null,
+                        }.Where(x => x != null));
+                    string sourceStr = p.Source != null ? $"{p.SourceTypeName} on {p.SourcePath}" : "?";
+                    string pluginName = p.Plugin != null ? $", plugin={p.PluginName}" : "";
+                    entries.Add($"  {nameDisplay} ({typeStr}) = {defaultStr} [{flags}] (cost: {p.BitUsage}) ← {sourceStr}{pluginName}");
+                }
+
+                sb.AppendLine($"NDMF Parameters on '{avatarRootName}' (post-build view, {total} total):");
+                foreach (var e in entries) sb.AppendLine(e);
+                sb.AppendLine($"  NDMF Synced Cost: {totalCost}/256 bits");
+                return sb.ToString().TrimEnd();
+            }
+            catch (Exception ex)
+            {
+                return $"Error during NDMF introspection: {ex.GetType().Name}: {ex.Message}";
+            }
+        }
+
+        /// <summary>One NDMF ProvidedParameter, read through reflection (no compile-time NDMF reference).</summary>
+        internal sealed class NdmfProvidedParameter
+        {
+            public string Name;
+            public string OriginalName;
+            /// <summary>ParameterNamespace as text ("Animator", "PhysBonesPrefix", ...), "?" when unreadable.</summary>
+            public string Namespace;
+            /// <summary>AnimatorControllerParameterType as text; null when NDMF leaves the type undecided.</summary>
+            public string TypeName;
+            public object Plugin;
+            public string PluginName;
+            public Component Source;
+            public string SourceTypeName;
+            public string SourceTypeFullName;
+            public string SourcePath;
+            public bool IsAnimatorOnly;
+            public bool IsHidden;
+            public bool WantSynced;
+            /// <summary>True for the avatar's own VRCExpressionParameters entries (NDMF's AvatarDescriptorProvider).</summary>
+            public bool SourceIsAvatarDescriptor;
+            public float? DefaultValue;
+            /// <summary>NDMF's own bit count: 0 for animator-only, unsynced or untyped parameters.</summary>
+            public int BitUsage;
+            /// <summary>Int/Float width when NDMF knows it (NDMF with Bit Width support); null otherwise.</summary>
+            public int? NumericBitWidth;
+        }
+
+        /// <summary>
+        /// Every parameter NDMF's ParameterInfo reports for <paramref name="go"/> (asset entries included).
+        /// Shared by ListNDMFParameters and CheckParameterBudget(source='ndmf').
+        /// </summary>
+        internal static bool TryGetProvidedParameters(GameObject go, out List<NdmfProvidedParameter> list, out string error)
+        {
+            list = null;
+            error = null;
+
             var paramInfoType = FindAnyType("nadena.dev.ndmf.ParameterInfo");
             if (paramInfoType == null)
-                return "Error: NDMF (nadena.dev.ndmf.ParameterInfo) not found. Install NDMF (Non-Destructive Modular Framework) to use this tool.";
+            {
+                error = "Error: NDMF (nadena.dev.ndmf.ParameterInfo) not found. Install NDMF (Non-Destructive Modular Framework) to use this tool.";
+                return false;
+            }
 
             try
             {
                 var forUiField = paramInfoType.GetField("ForUI", BindingFlags.Public | BindingFlags.Static);
                 var forUi = forUiField?.GetValue(null);
-                if (forUi == null) return "Error: NDMF ParameterInfo.ForUI is unavailable.";
+                if (forUi == null) { error = "Error: NDMF ParameterInfo.ForUI is unavailable."; return false; }
 
                 MethodInfo getMethod = null;
                 foreach (var m in paramInfoType.GetMethods())
@@ -52,16 +135,19 @@ namespace AjisaiFlow.UnityAgent.Editor.Tools
                         break;
                     }
                 }
-                if (getMethod == null) return "Error: NDMF GetParametersForObject method not found.";
+                if (getMethod == null) { error = "Error: NDMF GetParametersForObject method not found."; return false; }
 
                 var args = getMethod.GetParameters().Length == 1
                     ? new object[] { go }
                     : new object[] { go, null };
                 if (!(getMethod.Invoke(forUi, args) is IEnumerable result))
-                    return "Error: NDMF returned no parameter list.";
+                {
+                    error = "Error: NDMF returned no parameter list.";
+                    return false;
+                }
 
                 var providedType = FindAnyType("nadena.dev.ndmf.ProvidedParameter");
-                if (providedType == null) return "Error: NDMF ProvidedParameter type missing.";
+                if (providedType == null) { error = "Error: NDMF ProvidedParameter type missing."; return false; }
 
                 var pEffectiveName = providedType.GetProperty("EffectiveName");
                 var pOriginalName = providedType.GetProperty("OriginalName");
@@ -74,54 +160,50 @@ namespace AjisaiFlow.UnityAgent.Editor.Tools
                 var pWantSynced = providedType.GetProperty("WantSynced");
                 var pDefaultValue = providedType.GetProperty("DefaultValue");
                 var pBitUsage = providedType.GetProperty("BitUsage");
+                // NumericBitWidth exists only on NDMF versions that know the SDK's Bit Width.
+                var pNumericBitWidth = providedType.GetProperty("NumericBitWidth");
 
-                var sb = new StringBuilder();
-                var entries = new List<string>();
-                int total = 0;
-                int totalCost = 0;
-
+                var collected = new List<NdmfProvidedParameter>();
                 foreach (var pp in result)
                 {
                     if (pp == null) continue;
-                    total++;
 
-                    string name = pEffectiveName?.GetValue(pp) as string ?? "?";
-                    string original = pOriginalName?.GetValue(pp) as string;
-                    string ns = pNamespace?.GetValue(pp)?.ToString() ?? "?";
                     var source = pSource?.GetValue(pp) as Component;
                     var plugin = pPlugin?.GetValue(pp);
                     var paramType = pParameterType?.GetValue(pp);
-                    bool isAnimatorOnly = (pIsAnimatorOnly?.GetValue(pp) as bool?) ?? false;
-                    bool isHidden = (pIsHidden?.GetValue(pp) as bool?) ?? false;
-                    bool wantSynced = (pWantSynced?.GetValue(pp) as bool?) ?? false;
-                    float? defaultV = pDefaultValue?.GetValue(pp) as float?;
-                    int bits = (pBitUsage?.GetValue(pp) as int?) ?? 0;
-                    totalCost += bits;
+                    var sourceType = source != null ? source.GetType() : null;
 
-                    string typeStr = paramType?.ToString() ?? "Untyped";
-                    string nameDisplay = (original != null && original != name) ? $"{name} (orig:{original})" : name;
-                    string defaultStr = defaultV.HasValue ? defaultV.Value.ToString("F2") : "(none)";
-                    string flags = string.Join(",",
-                        new[]
-                        {
-                            wantSynced ? "Synced" : null,
-                            isAnimatorOnly ? "AnimatorOnly" : null,
-                            isHidden ? "Hidden" : null,
-                            ns == "PhysBonesPrefix" ? "PhysBonesPrefix" : null,
-                        }.Where(x => x != null));
-                    string sourceStr = source != null ? $"{source.GetType().Name} on {FormatScenePath(source)}" : "?";
-                    string pluginName = plugin != null ? $", plugin={plugin.GetType().Name}" : "";
-                    entries.Add($"  {nameDisplay} ({typeStr}) = {defaultStr} [{flags}] (cost: {bits}) ← {sourceStr}{pluginName}");
+                    collected.Add(new NdmfProvidedParameter
+                    {
+                        Name = pEffectiveName?.GetValue(pp) as string ?? "?",
+                        OriginalName = pOriginalName?.GetValue(pp) as string,
+                        Namespace = pNamespace?.GetValue(pp)?.ToString() ?? "?",
+                        TypeName = paramType?.ToString(),
+                        Plugin = plugin,
+                        PluginName = plugin?.GetType().Name,
+                        Source = source,
+                        SourceTypeName = sourceType?.Name,
+                        SourceTypeFullName = sourceType?.FullName,
+                        SourcePath = source != null ? FormatScenePath(source) : null,
+                        IsAnimatorOnly = (pIsAnimatorOnly?.GetValue(pp) as bool?) ?? false,
+                        IsHidden = (pIsHidden?.GetValue(pp) as bool?) ?? false,
+                        WantSynced = (pWantSynced?.GetValue(pp) as bool?) ?? false,
+                        SourceIsAvatarDescriptor = source != null
+                            && sourceType.FullName == VRChatTools.VrcDescriptorTypeName
+                            && source.gameObject == go,
+                        DefaultValue = pDefaultValue?.GetValue(pp) as float?,
+                        BitUsage = (pBitUsage?.GetValue(pp) as int?) ?? 0,
+                        NumericBitWidth = pNumericBitWidth?.GetValue(pp) as int?,
+                    });
                 }
 
-                sb.AppendLine($"NDMF Parameters on '{avatarRootName}' (post-build view, {total} total):");
-                foreach (var e in entries) sb.AppendLine(e);
-                sb.AppendLine($"  NDMF Synced Cost: {totalCost}/256 bits");
-                return sb.ToString().TrimEnd();
+                list = collected;
+                return true;
             }
             catch (Exception ex)
             {
-                return $"Error during NDMF introspection: {ex.GetType().Name}: {ex.Message}";
+                error = $"Error during NDMF introspection: {ex.GetType().Name}: {ex.Message}";
+                return false;
             }
         }
 
@@ -326,6 +408,23 @@ namespace AjisaiFlow.UnityAgent.Editor.Tools
             counts = default;
             if (!TryCollectNdmfErrors(out var entries, out diagnostic)) return false;
             foreach (var e in entries) Tally(ref counts, e.severity);
+            return true;
+        }
+
+        /// <summary>
+        /// Severity tallies over the entries whose report's avatar name passes
+        /// <paramref name="avatarFilter"/>. An entry whose report carries no avatar name is counted
+        /// too (it cannot be told apart).
+        /// </summary>
+        internal static bool TryGetErrorReportCounts(Func<string, bool> avatarFilter, out NdmfErrorCounts counts, out string diagnostic)
+        {
+            counts = default;
+            if (!TryCollectNdmfErrors(out var entries, out diagnostic)) return false;
+            foreach (var e in entries)
+            {
+                if (avatarFilter != null && !string.IsNullOrEmpty(e.avatar) && !avatarFilter(e.avatar)) continue;
+                Tally(ref counts, e.severity);
+            }
             return true;
         }
 

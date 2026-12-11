@@ -6,7 +6,56 @@
 
 ## [Unreleased]
 
+### Added
+
+- `ApplyScriptChanges` を追加。スクリプトを編集したあとの取り込み、コンパイル、ドメインリロードを 1 回の呼び出しで追い、新しいコードが読み込まれたかを `LOADED` / `COMPILE_FAILED` / `NOT_IMPORTED` / `STALE_LOADED` の判定で返す。読み込み済みのアセンブリとディスク上の DLL の MVID を比べる。リロードで呼び出しが切れたときは、`resumeId`（直前の実行なら `'last'`）で呼び直すと最後の判定を受け取れる (#40)
+- `GetToolCallResult` を追加。MCP の呼び出しごとに ID（`callId`）を振り、時間切れになった呼び出しが Unity 側で続いているか、終わったかを後から確かめて結果を取れる。`callId` を省くと直近の呼び出しを新しい順に並べる。`ExecuteUnityTool` に `detachAfterSeconds` を足し、指定した秒数で終わっていなければ、処理を続けたまま `callId` を返せるようにした。時間切れのエラーにも `callId` と状態を入れた。時間切れの呼び出しは自動では再送しない (#37)
+- `PumpEditorUpdates` を追加。背面の Unity に、フォーカスを奪わずに Editor の更新を促し、更新の回数、`Time.frameCount`、コンパイル中かどうかなどを促す前と後で比べて返す。更新が進まなかったときは、前面化が必要だとそのまま書く。`BringUnityToForeground` の説明から、先にこのツールを試すよう案内する (#39)
+- `GetEditorState` に `windowState`（`foreground` / `background` / `minimized` / `unknown`）を足した。Unity が背面で、メインスレッドが止まっているときは、背面が原因かもしれないと `verdict` で案内する (#38)
+- `CheckParameterBudget` に `source` を足した。`asset`（既定）は Expression Parameters アセットだけを、`ndmf` は Modular Avatar や VRCFury がビルド時に足すパラメーターも含めて、`baked` はアバターの複製を NDMF でベイクした結果を数える。`baked` は公開するツールのリスク上限が `Dangerous` のときだけ使える (#41)
+- 対象を指す引数は、ツールごとに名前が違っていても別名で受け付ける（`goName` / `gameObjectName` / `name`、`avatarRootName` / `avatarName`、`titleContains` / `windowTitleContains` など）。読み替えたときは結果の先頭に `Info: 'goName' was read as 'gameObjectName'.` を付ける。読み替え先が 1 つに決まらないときは読み替えない。`DescribeUnityTool` に受け付ける別名を載せる。チャットの XML 形式の呼び出しにも同じ表を使う (#36)
+- `AddAnimatorLayer` に `weight` を足し、追加するレイヤーの重みを同時に指定できるようにした。結果に、追加したレイヤーの番号と実際の重みを書く (#42)
+
+### Changed
+
+- `RunEditorScript` と `RunEditorScriptAsync` を、Editor に同梱の Roslyn で C# 9.0 としてコンパイルする。ローカル関数、`default` リテラル、8 要素以上のタプルが使える。Roslyn を使えない環境では、これまでの Mono のコンパイラ（C# 7.0 相当）に戻し、エラー文にその理由を書く (#44)
+- 未知の引数は、ツールの Risk に関係なく実行前に拒否する（`-32602`）。読み取り系のツール、`ExecuteUnityTool` の外側のキー、`SearchUnityTool` / `DescribeUnityTool`、Unity のメインスレッドを通さずに答えるツールも同じ扱いにした。これまで読み取り系は警告を付けて既定値で実行していた (#35)
+- `UploadVRChatAvatar` と `UploadVRChatWorld` は、アップロードを開始して jobId をすぐに返すようにした。結果は `GetVRChatAvatarUploadResult` / `GetVRChatWorldUploadResult` で取る。アップロード中にもう一度呼んだときは、新しく始めずに実行中の jobId を返す (#33)
+- 待機するツールが 1 回の呼び出しで待つ時間を、50 秒までに揃えた（`WaitForCompilation`、`GetJobResult`、`FindReferencesTo`、`CheckVRChatAuthentication` など）。指定より短く切ったときは、その旨と、呼び直せば続きを待てることを結果に書く。`WaitForCompilation` と `FindReferencesTo` の `timeoutSeconds` の既定は 45 秒にした (#33)
+- `CheckParameterBudget`、`ValidateAvatar`、`OptimizeParameterBudget` は、VRChat SDK の Bit Width を反映して bit を数える (#41)
+- リスク上限で呼び出しを拒否するときのエラー文に、そのツールの Risk と、その Risk がどこから決まったか（名前の接頭辞か属性か）、設定 `MCPServerExposeRisk` の場所を書く。上限を上げるかどうかは利用者が決めることも書いた (#43)
+
 ### Fixed
+
+- MCP クライアントが 60 秒で呼び出しを打ち切るため、待機系のツールが 60 秒を超えて待つと結果が届かなかった問題。`UploadVRChatAvatar` では、打ち切られたあとに呼び直すと、同じアバターを 2 回アップロードするおそれがあった (#33)
+
+## [0.18.0-alpha.2] - 2026-11-29
+
+### Fixed
+
+- Animator As Code の Modular Avatar 拡張が未導入の環境で、UnityAgent のコンパイルが `CS0234` で失敗する問題を修正。AAC 本体だけでもビルダーツールを利用でき、導入済みの VRChat・Modular Avatar 拡張をスニペットに読み込む。
+
+## [0.18.0-alpha.1] - 2026-11-25
+
+### Added
+
+- Bridge 経由で同じ Unity Editor を使う一連の作業を予約できるようにした。予約者ラベル、用途、期限を照会でき、同じ Editor のドメインリロード後も予約を引き継ぐ。
+- `VerifyLoadedVersion` を追加。UPM パッケージの参照元、ロード済みアセンブリの MVID、アセットのインポート結果を照合する。CLI では期待値に一致した場合だけ後続の操作を実行できる。
+- `GetUnityConnectionStatus` を追加。Bridge の生存と、Unity の実行可否、コンパイル、再接続、ダイアログ待ちを個別に確認できる。
+- `CaptureSequenceFrame` を追加。対応するシーケンスの時刻とカメラを指定し、評価後の PNG、時刻、カメラ情報をまとめて返す。
+- Gesture Manager の Expression Menu、ジェスチャー、OSC、プレビュー操作を拡充。Expression Menu と Animator Controller の一覧に絞り込みを追加。
+- シーンの検査結果、依存アセットの容量、Renderer や三角形の件数を返すサンプルと、プロジェクト固有の MCP ツールを登録するガイドを追加。
+
+### Changed
+
+- 大きなツール結果をページごとに取得できるようにした。続きの取得は保存済みの結果を読み、元の操作を再実行しない。
+- UI 操作のイベント送信と、対応する値設定の読み戻しを区別する。UI 操作とスクリプトジョブの結果を同じ Editor セッション内で ID により再照会できる。
+- 変更系 MCP ツールの未知の引数を実行前に拒否する。主要なシーン編集、Prefab、アセット操作では対象が一意に決まることを確認し、成功時に実際の対象パスを返す。
+- MCP クライアントが接続先の Editor、プロジェクト、シーンを照合し、HTTP、JSON-RPC、ツール実行の失敗を区別できるようにした。
+
+### Fixed
+
+- Editor の再接続時に、旧接続の終了や応答が新しい接続へ影響する競合を修正。中断された操作の自動再送を防ぎ、Bridge の応答に Unity が生成した画像を含める。
 - `GetVRChatBuildTestResult` に `waitSeconds` を 60 秒以上指定すると、MCP クライアントが 60 秒で呼び出しを打ち切り、結果が届かない問題。待つ時間の上限を 110 秒から 50 秒に下げた
 
 ## [0.17.0] - 2026-10-05
@@ -711,7 +760,9 @@
 - Claude CLI プロバイダーが出力をリアルタイムに流していなかった
 - 固定のタイムアウトを、無応答の時間で判定するタイムアウトに変えた。応答中なのにタイムアウトする誤判定を防ぐ
 
-[Unreleased]: https://github.com/lighfu/unity-agent/compare/editor-v0.17.0...HEAD
+[Unreleased]: https://github.com/lighfu/unity-agent/compare/editor-v0.18.0-alpha.2...HEAD
+[0.18.0-alpha.2]: https://github.com/lighfu/unity-agent/compare/editor-v0.18.0-alpha.1...editor-v0.18.0-alpha.2
+[0.18.0-alpha.1]: https://github.com/lighfu/unity-agent/compare/editor-v0.17.0...editor-v0.18.0-alpha.1
 [0.17.0]: https://github.com/lighfu/unity-agent/compare/editor-v0.16.1...editor-v0.17.0
 [0.16.1]: https://github.com/lighfu/unity-agent/compare/editor-v0.16.0...editor-v0.16.1
 [0.16.0]: https://github.com/lighfu/unity-agent/compare/editor-v0.15.0...editor-v0.16.0

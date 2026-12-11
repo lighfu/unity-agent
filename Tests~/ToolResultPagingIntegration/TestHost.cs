@@ -91,6 +91,8 @@ namespace AjisaiFlow.UnityAgent.Editor.MCP
         internal static void NoteMainThreadTick() { }
         internal static void NoteToolStart(string tool) { }
         internal static void NoteToolFinish() { }
+        internal static (string Status, string Reason, int? MainThreadAgeMs, string PlayMode, string ModalDescription) ReadReadiness()
+            => ("ready", null, 0, "edit", null);
     }
 }
 namespace AjisaiFlow.UnityAgent.Editor.Tools
@@ -100,6 +102,7 @@ namespace AjisaiFlow.UnityAgent.Editor.Tools
         internal static byte[] PendingImageBytes;
         internal static string PendingImageMimeType;
         internal static void ClearPendingImage() { PendingImageBytes = null; PendingImageMimeType = null; }
+        internal static void SetPendingImage(byte[] bytes, string mimeType, bool dumpDebugCopy) { PendingImageBytes = bytes; PendingImageMimeType = mimeType; }
     }
     internal static class EditorStateTools
     {
@@ -111,10 +114,27 @@ namespace AjisaiFlow.UnityAgent.Editor.Tools
     internal static class ModalDialogTools
     {
         internal static int Calls;
-        internal static string AnswerModalDialog(string button, string title, bool dryRun) { Calls++; return FixtureTools.LongText; }
+        internal static bool LastDryRun;
+        internal static string LastTitle;
+        internal static string AnswerModalDialog(string button, string title, bool dryRun) { Calls++; LastDryRun = dryRun; LastTitle = title; return FixtureTools.LongText; }
         internal static string ListModalAutoAnswers() => FixtureTools.LongText;
     }
     internal static class VRChatBuildTestTools { internal static Func<string> MatchOffMainThread(string job, int wait) => () => FixtureTools.LongText; }
+    internal static class VRChatUploadTools
+    {
+        internal static string LastJob; internal static int LastWait;
+        internal static string LastKind;
+        internal static Func<string> MatchAvatarUploadOffMainThread(string job, int wait) { LastKind = "avatar"; LastJob = job; LastWait = wait; return () => FixtureTools.LongText; }
+        internal static Func<string> MatchWorldUploadOffMainThread(string job, int wait) { LastKind = "world"; LastJob = job; LastWait = wait; return () => FixtureTools.LongText; }
+    }
+    public static class ScriptJobTools
+    {
+        [AgentTool("job fixture", Risk = ToolRisk.Safe)]
+        public static IEnumerator GetJobResult(string jobId, int waitSeconds = 0) { yield return FixtureTools.LongText; }
+        internal static string LastJob;
+        internal static int LastWait;
+        internal static Func<string> MatchOffMainThread(string job, int wait) { LastJob = job; LastWait = wait; return () => FixtureTools.LongText; }
+    }
     internal static class ToolUtility
     {
         internal static bool TryParseBool(string value, out bool result) => bool.TryParse(value, out result);
@@ -122,6 +142,9 @@ namespace AjisaiFlow.UnityAgent.Editor.Tools
     public static class FixtureTools
     {
         public static int Calls, NativeOffset, NativeLimit;
+        public static int Changes;
+        [AgentTool("mutating binder fixture")]
+        public static string SetPagingFixture(int value = 0) { Changes++; return value.ToString(); }
         public static readonly string LongText = string.Join("\n", System.Linq.Enumerable.Range(0, 205)) + "\n";
         [AgentTool("paging fixture", Risk = ToolRisk.Safe)]
         public static string GetPagingFixture(int offset = 17, int limit = 23) { Calls++; NativeOffset = offset; NativeLimit = limit; return LongText; }
@@ -135,5 +158,39 @@ namespace AjisaiFlow.UnityAgent.Editor.Tools
         public static string GetPagingChoiceFixture() { Calls++; UserChoiceState.IsPending = true; UserChoiceState.Question = "fixture"; return "__WAITING_USER_CHOICE__"; }
         [AgentTool("paging fixture", Risk = ToolRisk.Safe)]
         public static string GetPagingShortFixture() => "short";
+    }
+    // #37 call-ledger fixture: an async tool that keeps running until the test releases it.
+    // Description must not mention paging (search-order checks).
+    public static class LedgerFixtureTools
+    {
+        public static volatile bool Release;
+        public static int Runs;
+        public static readonly string BigText = string.Join("\n", System.Linq.Enumerable.Select(System.Linq.Enumerable.Range(0, 300), i => "ledger line " + i)) + "\n";
+        [AgentTool("ledger gated fixture", Risk = ToolRisk.Safe)]
+        public static IEnumerator GetLedgerGatedFixture() { Runs++; while (!Release) yield return null; yield return BigText; }
+    }
+    // #36 target-argument alias fixtures. Descriptions must not mention paging (search-order checks).
+    public static class AliasFixtureTools
+    {
+        [AgentTool("alias target fixture", Risk = ToolRisk.Safe)]
+        public static string GetAliasTargetFixture(string goName = "", int depth = 0) => "go=" + goName;
+        [AgentTool("alias avatar fixture", Risk = ToolRisk.Caution)]
+        public static string SetAliasAvatarFixture(string avatarRootName, string gameObjectName = "") => $"av={avatarRootName};go={gameObjectName}";
+        [AgentTool("alias window fixture", Risk = ToolRisk.Safe)]
+        public static string CaptureAliasWindowFixture(string titleContains = "") => "win=" + titleContains;
+        [AgentTool("alias two-target fixture", Risk = ToolRisk.Safe)]
+        public static string GetAliasTwoTargetFixture(string goName = "", string gameObjectName = "") => $"go={goName};gameObject={gameObjectName}";
+    }
+    // Same class / method names as production: the 'name' allow-list keys on DeclaringType.Name.
+    public static class HierarchyTools
+    {
+        [AgentTool("select fixture", Risk = ToolRisk.Safe)]
+        public static string SelectGameObject(string name) => "selected=" + name;
+    }
+    public static class SceneTools
+    {
+        public static int Creates;
+        [AgentTool("create fixture")]
+        public static string CreateGameObject(string name, string parentName = "") { Creates++; return "created=" + name; }
     }
 }

@@ -1,0 +1,15 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net9.0</TargetFramework>
+    <LangVersion>9.0</LangVersion>
+    <ImplicitUsings>disable</ImplicitUsings>
+    <Nullable>disable</Nullable>
+    <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="Program.cs" />
+    <Compile Include="../../Editor/Tools/AssemblyMvidReader.cs" Link="AssemblyMvidReader.cs" />
+    <Compile Include="../../Editor/Tools/ScriptChangeVerdict.cs" Link="ScriptChangeVerdict.cs" />
+  </ItemGroup>
+</Project>

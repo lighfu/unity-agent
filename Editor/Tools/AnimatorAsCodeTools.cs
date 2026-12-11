@@ -1,9 +1,5 @@
 #if ANIMATOR_AS_CODE
 using AnimatorAsCode.V1;
-using AnimatorAsCode.V1.VRC;
-#if MODULAR_AVATAR
-using AnimatorAsCode.V1.ModularAvatar;
-#endif
 #endif
 using UnityEngine;
 using UnityEditor;
@@ -40,7 +36,20 @@ namespace AjisaiFlow.UnityAgent.Editor.Tools
     /// </summary>
     public static class AnimatorAsCodeTools
     {
-#if ANIMATOR_AS_CODE && MODULAR_AVATAR
+#if ANIMATOR_AS_CODE
+
+        internal const string ScriptNamespaces =
+            "System, System.Linq, System.Collections.Generic, UnityEngine, UnityEditor, UnityEditor.Animations, AnimatorAsCode.V1"
+#if ANIMATOR_AS_CODE_VRCHAT
+            + ", AnimatorAsCode.V1.VRC"
+#endif
+#if ANIMATOR_AS_CODE_MODULAR_AVATAR
+            + ", AnimatorAsCode.V1.ModularAvatar"
+#endif
+#if VRC_AVATARS_SDK
+            + ", VRC.SDK3.Avatars.Components"
+#endif
+            ;
 
         // ========== Session Storage ==========
 
@@ -149,8 +158,11 @@ namespace AjisaiFlow.UnityAgent.Editor.Tools
         [AgentTool(
             "Execute a C# snippet against an active AAC session. Body runs inside a static method with these in-scope parameters:\n" +
             "  AacFlBase aac, AacFlController ctrl, GameObject avatarRoot\n" +
-            "Available namespaces (auto-imported): System, System.Linq, System.Collections.Generic, UnityEngine, UnityEditor, UnityEditor.Animations, AnimatorAsCode.V1, AnimatorAsCode.V1.VRC, AnimatorAsCode.V1.ModularAvatar, VRC.SDK3.Avatars.Components.\n" +
-            "Use AAC fluent builder syntax (https://docs.hai-vr.dev/docs/products/animator-as-code/functions/base). For MA integration call MaAc.Create(holder) where holder is a GameObject you create under avatarRoot.\n" +
+            "Available namespaces (auto-imported): " + ScriptNamespaces + ".\n" +
+            "Use AAC fluent builder syntax (https://docs.hai-vr.dev/docs/products/animator-as-code/functions/base).\n" +
+#if ANIMATOR_AS_CODE_MODULAR_AVATAR
+            "For MA integration call MaAc.Create(holder) where holder is a GameObject you create under avatarRoot.\n" +
+#endif
             "Use `return \"summary\";` to log what you built — the string is stored in the session and returned. Multiple calls accumulate.\n" +
             "Compile errors are reported with line numbers; your code starts at line 1. Requires user confirmation per call.",
             Risk = ToolRisk.Caution)]
@@ -197,7 +209,7 @@ namespace AjisaiFlow.UnityAgent.Editor.Tools
                 foreach (CompilerError error in results.Errors)
                 {
                     if (!error.IsWarning)
-                        sb.AppendLine($"  Line {error.Line - LineOffset}: {error.ErrorText}");
+                        sb.AppendLine($"  Line {error.Line}: {error.ErrorText}");
                 }
                 return sb.ToString().TrimEnd();
             }
@@ -224,29 +236,18 @@ namespace AjisaiFlow.UnityAgent.Editor.Tools
             }
         }
 
-        // 自動 using の総行数 + namespace/class/method の宣言ライン数。
-        // BuildAacSource を変更した場合は同期して更新する。
-        private const int LineOffset = 13;
-
         // 参照アセンブリのホワイトリストは ToolUtility.IsScriptReference に共通化済み
         // (RunEditorScript と共有 — mono.exe コマンドライン長オーバーフロー対策)。
 
         private static string BuildAacSource(string code)
         {
             var sb = new StringBuilder();
-            sb.AppendLine("using System;");
-            sb.AppendLine("using System.Linq;");
-            sb.AppendLine("using System.Collections.Generic;");
-            sb.AppendLine("using UnityEngine;");
-            sb.AppendLine("using UnityEditor;");
-            sb.AppendLine("using UnityEditor.Animations;");
-            sb.AppendLine("using AnimatorAsCode.V1;");
-            sb.AppendLine("using AnimatorAsCode.V1.VRC;");
-            sb.AppendLine("using AnimatorAsCode.V1.ModularAvatar;");
-            sb.AppendLine("using VRC.SDK3.Avatars.Components;");
+            foreach (var scriptNamespace in ScriptNamespaces.Split(new[] { ", " }, StringSplitOptions.None))
+                sb.Append("using ").Append(scriptNamespace).AppendLine(";");
             sb.AppendLine("namespace AacScript {");
             sb.AppendLine("  public static class DynamicScript {");
             sb.AppendLine("    public static object Execute(AacFlBase aac, AacFlController ctrl, GameObject avatarRoot) {");
+            sb.AppendLine("#line 1");
             sb.AppendLine(code);
             if (!code.Contains("return "))
                 sb.AppendLine("      return null;");
