@@ -76,6 +76,13 @@ namespace AjisaiFlow.UnityAgent.Editor.MCP
         /// top-level window enumeration ~100 times a second for the life of the editor.
         /// </summary>
         static volatile bool _mainWindowResolved;
+
+        /// <summary>
+        /// The main window handle cached by <see cref="NotePump"/> while the editor was responsive, or
+        /// IntPtr.Zero. Safe from any thread (a pointer-sized read). EditorWindowState prefers it over a
+        /// stall-time lookup, which could resolve to a popup instead (#38).
+        /// </summary>
+        internal static IntPtr CachedMainWindow => _mainWindow;
 #endif
 
         static MainThreadWatchdog()

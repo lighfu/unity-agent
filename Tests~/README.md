@@ -11,6 +11,9 @@ dotnet run --project Tests~/MCPBridge/MCPBridge.Tests.csproj --configuration Rel
 dotnet run --project Tests~/ToolResultPaging/ToolResultPaging.Tests.csproj --configuration Release
 dotnet run --project Tests~/ToolResultPagingIntegration/ToolResultPagingIntegration.Tests.csproj --configuration Release
 dotnet run --project Tests~/ToolSourcePaging/ToolSourcePaging.Tests.csproj --configuration Release
+dotnet run --project Tests~/ScriptChanges/ScriptChanges.Tests.csproj --configuration Release
+dotnet run --project Tests~/ParameterBudget/ParameterBudget.Tests.csproj --configuration Release
+dotnet run --project Tests~/ScriptCompiler/ScriptCompiler.Tests.csproj --configuration Release
 dotnet run --project Tests~/GestureManagerGestures/GestureManagerGestures.Tests.csproj --configuration Release
 dotnet run --project Tests~/GestureManagerMenu/GestureManagerMenu.Tests.csproj --configuration Release
 dotnet run --project Tests~/GestureManagerMenu/GestureManagerMenu.Tests.csproj --configuration Release -p:GmEnabled=false
@@ -58,6 +61,13 @@ continuation tool to check that reading a page never invokes a modifying tool
 again. The source paging harness verifies native console/error-report windows
 and file reads beyond former fixed output limits. Go transport tests cover the
 same ExecuteUnityTool paging envelope and unchanged continuation JSON.
+
+The script-change harness checks the ApplyScriptChanges verdicts and the on-disk MVID
+reader. The parameter-budget harness checks bit costs with Bit Width, merging asset and
+build-time parameters, and the report lines. The script-compiler harness checks the
+Roslyn response file, diagnostic parsing and line-number correction for RunEditorScript.
+Set `UNITYAGENT_UNITY_DATA` to an editor's `Editor/Data` folder to also compile a script
+with that editor's bundled `csc.dll`.
 
 GitHub Actions runs the C# harnesses on Windows and Linux, and runs the Go tests
 with the race detector on Linux. Locally, `go test -race ./...` also needs a

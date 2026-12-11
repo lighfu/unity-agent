@@ -574,5 +574,6 @@
   "Web 検索と組み合わせて答えるサービス": "A service that answers with web search",
   "ブラウザごしにやり取りする": "Talks through a web browser",
   "手でコピーして貼り付ける": "Copy and paste by hand",
-  "外部のエージェントが UnityAgent につなぐ": "External agents connect to UnityAgent"
+  "外部のエージェントが UnityAgent につなぐ": "External agents connect to UnityAgent",
+  "公開するツールのリスク上限": "Max risk of exposed tools"
 }

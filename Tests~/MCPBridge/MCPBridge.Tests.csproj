@@ -13,5 +13,6 @@
     <Compile Include="../../Editor/MCP/MainThreadWatchdog.cs" Link="MainThreadWatchdog.cs" />
     <Compile Include="../../Editor/MCP/SimpleJson.cs" Link="SimpleJson.cs" />
     <Compile Include="../../Editor/MCP/MCPToolFailure.cs" Link="MCPToolFailure.cs" />
+    <Compile Include="../../Editor/MCP/ToolCallLedger.cs" Link="ToolCallLedger.cs" />
   </ItemGroup>
 </Project>

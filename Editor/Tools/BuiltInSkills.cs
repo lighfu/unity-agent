@@ -1258,15 +1258,10 @@ Get the FX AnimatorController asset path.
 <tool name=""AddAnimatorLayer"">
 <arg name=""controllerPath"">fxControllerPath</arg>
 <arg name=""layerName"">Toggle_toggleName</arg>
-</tool>
-```
-```
-<tool name=""SetAnimatorLayerWeight"">
-<arg name=""controllerPath"">fxControllerPath</arg>
-<arg name=""layerIndex"">layerIndex</arg>
 <arg name=""weight"">1.0</arg>
 </tool>
 ```
+The result reports the new layer's index (use it as layerIndex below) and its weight. The weight must be 1.0; a layer with weight 0 has no effect (fix it with SetAnimatorLayerWeight).
 
 ### Step 6: Add States
 ```
@@ -2620,7 +2615,8 @@ Fix method: See ReadSkill('avatar-optimization').
 <arg name=""avatarRootName"">avatarRootName</arg>
 </tool>
 ```
-→ Sync parameter bit consumption. Exceeding 256 bits is an error.
+→ Sync parameter bit consumption (Int/Float use their SDK Bit Width). Exceeding 256 bits is an error.
+The default (source=""asset"") reads only the Expression Parameters asset. Add <arg name=""source"">ndmf</arg> to include parameters Modular Avatar/NDMF add at build time, or <arg name=""source"">baked</arg> to count the result of an NDMF bake (slow; the original avatar is not modified; it writes and deletes generated assets, so it needs MCPServerExposeRisk = Dangerous and does not run in Play Mode).
 
 Solutions:
 - Remove unnecessary parameters:
@@ -2630,6 +2626,7 @@ Solutions:
 </tool>
 - Change to synced=false (local only)
 - Change Int→Bool (save 8bit→1bit)
+- Lower the Bit Width of Int/Float parameters (VRChat SDK 3.10.6+, 2-8 bits)
 
 ### PhysBone Issues
 ```

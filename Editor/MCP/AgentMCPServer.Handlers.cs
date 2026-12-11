@@ -95,13 +95,24 @@ namespace AjisaiFlow.UnityAgent.Editor.MCP
             ))
         );
 
+        // Mirrored by the Bridge's ExecuteUnityTool schema (main.go handleToolsList); keep both in step.
+        internal const string DetachDescriptionSuffix =
+            "On timeout or detach, the reply carries a callId; read the outcome with ExecuteUnityTool(name='GetToolCallResult', arguments={callId}) " +
+            "before retrying. Calls are never retried automatically.";
+
+        internal const string DetachArgumentDescription =
+            "0 = wait for completion (up to 120 s). N>0: if the tool has not finished after N seconds, return its callId and state " +
+            "instead of waiting; the call keeps running (a tool holding the main thread cannot be interrupted). " +
+            "Use a value below your client's own timeout, e.g. 45.";
+
         static JNode BuildExecuteToolSchema() => JNode.Obj(
             ("name", JNode.Str("ExecuteUnityTool")),
             ("description", JNode.Str(
                 "Execute a Unity Editor tool by name. Arguments are passed as a JSON object keyed by parameter name. " +
                 "Use DescribeUnityTool to find the exact argument names and types. Long results return a " +
                 "text snapshot page; continue with ReadUnityToolResultPage(resultId, offset=page.nextOffset). " +
-                "resultOffset/resultLimit/resultMaxChars apply to completed result text, outside arguments.")),
+                "resultOffset/resultLimit/resultMaxChars apply to completed result text, outside arguments. " +
+                DetachDescriptionSuffix)),
             ("inputSchema", JNode.Obj(
                 ("type", JNode.Str("object")),
                 ("properties", JNode.Obj(
@@ -110,11 +121,17 @@ namespace AjisaiFlow.UnityAgent.Editor.MCP
                         ("description", JNode.Str("Exact tool name. Obtain via SearchUnityTool.")))),
                     ("arguments", JNode.Obj(
                         ("type", JNode.Str("object")),
-                        ("description", JNode.Str("Parameters as a JSON object. Keys must match the tool's parameter names. Example: {\"gameObjectName\":\"MyObject\"}.")),
+                        ("description", JNode.Str("Parameters as a JSON object. Keys must match the tool's parameter names; common target aliases (gameObjectName/goName/name, avatarRootName/avatarName, titleContains/windowTitleContains) are read as the tool's own name when unambiguous, with an Info line. Example: {\"gameObjectName\":\"MyObject\"}.")),
                         ("additionalProperties", JNode.Bool(true)))),
                     ("resultOffset", JNode.Obj(("type", JNode.Str("integer")), ("minimum", JNode.Num(0)), ("default", JNode.Num(0)))),
                     ("resultLimit", JNode.Obj(("type", JNode.Str("integer")), ("minimum", JNode.Num(1)), ("maximum", JNode.Num(200)), ("default", JNode.Num(50)))),
-                    ("resultMaxChars", JNode.Obj(("type", JNode.Str("integer")), ("minimum", JNode.Num(1024)), ("maximum", JNode.Num(32768)), ("default", JNode.Num(8192))))
+                    ("resultMaxChars", JNode.Obj(("type", JNode.Str("integer")), ("minimum", JNode.Num(1024)), ("maximum", JNode.Num(32768)), ("default", JNode.Num(8192)))),
+                    ("detachAfterSeconds", JNode.Obj(
+                        ("type", JNode.Str("integer")),
+                        ("minimum", JNode.Num(0)),
+                        ("maximum", JNode.Num(ToolResultRequest.MaxDetachAfterSeconds)),
+                        ("default", JNode.Num(0)),
+                        ("description", JNode.Str(DetachArgumentDescription))))
                 )),
                 ("required", JNode.Arr(JNode.Str("name"), JNode.Str("arguments")))
             ))
@@ -231,7 +248,7 @@ namespace AjisaiFlow.UnityAgent.Editor.MCP
                 if (!AgentSettings.IsToolEnabled(method.Name, info.isExternal))
                     return $"Error: Tool '{name}' is disabled.";
                 if ((int)info.resolvedRisk > (int)exposeRisk)
-                    return $"Error: Tool '{name}' exceeds current risk limit ({exposeRisk}).";
+                    return "Error: " + MCPRiskLimit.Rejection(method.Name, info, exposeRisk);
 
                 var sb = new System.Text.StringBuilder();
                 sb.Append($"# {method.Name}\n");
@@ -262,6 +279,10 @@ namespace AjisaiFlow.UnityAgent.Editor.MCP
                             sb.Append($" = {p.DefaultValue ?? "null"}");
                         else
                             sb.Append(" *(required)*");
+                        // 対象を指す引数の別名 (#36)。Invoker / チャット経路が読み替えるものと同じ表。
+                        var aliases = TargetArgumentAliases.AcceptedAliases(method, parameters, p.Name);
+                        if (aliases.Count > 0)
+                            sb.Append(" (also accepted: ").Append(string.Join(", ", aliases)).Append(')');
                         sb.Append('\n');
                     }
                 }
@@ -270,6 +291,9 @@ namespace AjisaiFlow.UnityAgent.Editor.MCP
                     "These do not replace the tool's arguments.offset/limit. Long results include resultId, text and page.nextOffset; " +
                     "read further pages with ExecuteUnityTool(name=\"ReadUnityToolResultPage\", arguments={\"resultId\":\"...\",\"offset\":...}). " +
                     "Continuation reads the completed snapshot and never executes the original action again.");
+                sb.Append("\n**Long calls:** envelope detachAfterSeconds=N (1..").Append(ToolResultRequest.MaxDetachAfterSeconds)
+                  .Append(") replies with a callId after N seconds while the call keeps running. On a timeout or detach, read the outcome with " +
+                    "ExecuteUnityTool(name=\"GetToolCallResult\", arguments={\"callId\":\"...\"}) before running the tool again.");
                 return sb.ToString();
             }
             return $"Error: Tool '{name}' not found.";

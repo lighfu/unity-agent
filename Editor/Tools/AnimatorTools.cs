@@ -357,18 +357,36 @@ namespace AjisaiFlow.UnityAgent.Editor.Tools
             return $"Success: Set layer[{layerIndex}] '{layers[layerIndex].name}' weight to {weight:F2}.";
         }
 
-        [AgentTool("Add a new layer to an AnimatorController.")]
-        public static string AddAnimatorLayer(string controllerPath, string layerName)
+        [AgentTool(@"Add a new layer to an AnimatorController.
+weight: default weight (0-1) for the new layer. Omit it to leave the weight Unity assigns (it is not changed). A layer with weight 0 has no effect on the Animator; set weight here, or change it later with SetAnimatorLayerWeight.
+The result reports the new layer's index and its actual weight. The layer name may be made unique (e.g. a duplicate name gets a suffix); the result shows the name that was used.")]
+        public static string AddAnimatorLayer(string controllerPath, string layerName, float weight = float.NaN)
         {
             var controller = AssetDatabase.LoadAssetAtPath<AnimatorController>(controllerPath);
             if (controller == null) return $"Error: AnimatorController not found at '{controllerPath}'.";
 
+            // Validate before any change so a bad weight leaves the controller untouched.
+            if (!float.IsNaN(weight) && (float.IsInfinity(weight) || weight < 0f || weight > 1f))
+                return $"Error: weight must be between 0 and 1 (got {weight}). Omit it to leave the default weight unchanged.";
+
+            // One RecordObject covers both the add and the weight write (same undo group).
             Undo.RecordObject(controller, "Add Animator Layer");
             controller.AddLayer(layerName);
 
-            EditorUtility.SetDirty(controller);
             var layers = controller.layers;
-            return $"Success: Added layer '{layerName}' (index={layers.Length - 1}) to controller.";
+            int index = layers.Length - 1;
+            if (!float.IsNaN(weight))
+            {
+                // layers is a copy; must reassign (same as SetAnimatorLayerWeight)
+                layers[index].defaultWeight = weight;
+                controller.layers = layers;
+                layers = controller.layers;
+            }
+
+            EditorUtility.SetDirty(controller);
+            // AddLayer(string) makes the name unique, so report the stored name, not layerName.
+            var added = layers[index];
+            return $"Success: Added layer '{added.name}' (index={index}, weight={added.defaultWeight:F2}) to controller.";
         }
 
         [AgentTool("Remove a layer from an AnimatorController by index. Removes the layer's StateMachine, all states, and transitions. Layer 0 is the base layer and cannot be removed. Requires user confirmation.")]

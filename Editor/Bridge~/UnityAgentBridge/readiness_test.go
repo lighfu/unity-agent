@@ -122,3 +122,64 @@ func waitForMCPReadiness(t *testing.T, bridge *Bridge, readiness string) unityCo
 		time.Sleep(time.Millisecond)
 	}
 }
+
+func TestUnityConnectionStatusRejectsUnknownArguments(t *testing.T) {
+	bridge := newBridge("secret")
+	call := func(arguments string) *httptest.ResponseRecorder {
+		params := `{"name":"GetUnityConnectionStatus"`
+		if arguments != "" {
+			params += `,"arguments":` + arguments
+		}
+		return postStatusTestRPC(bridge, `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":`+params+`}}`)
+	}
+	type rpcReply struct {
+		Result *struct {
+			Content []struct{ Text string }
+		}
+		Error *struct {
+			Code    int
+			Message string
+			Data    struct {
+				Tool        string
+				Suggestions []string
+			}
+		}
+	}
+	decode := func(rec *httptest.ResponseRecorder) rpcReply {
+		t.Helper()
+		var reply rpcReply
+		if err := json.Unmarshal(rec.Body.Bytes(), &reply); err != nil {
+			t.Fatalf("invalid reply: %s (%v)", rec.Body.String(), err)
+		}
+		return reply
+	}
+
+	rejected := decode(call(`{"x":1}`))
+	if rejected.Error == nil || rejected.Error.Code != -32602 || !strings.Contains(rejected.Error.Message, "unknown argument 'x'") ||
+		!strings.Contains(rejected.Error.Message, "takes no arguments") || rejected.Error.Data.Tool != unityConnectionStatusTool {
+		t.Fatalf("unknown argument was not rejected: %+v", rejected)
+	}
+	// The hint must not send the caller to Unity's DescribeUnityTool, which does not know this
+	// Bridge-local tool and is unreachable in the very case this tool exists for.
+	if len(rejected.Error.Data.Suggestions) != 1 || !strings.Contains(rejected.Error.Data.Suggestions[0], "with no arguments") ||
+		strings.Contains(strings.Join(rejected.Error.Data.Suggestions, " "), "DescribeUnityTool") {
+		t.Fatalf("rejection carries a misleading suggestion: %+v", rejected.Error.Data.Suggestions)
+	}
+	notObject := decode(call(`[1]`))
+	if notObject.Error == nil || notObject.Error.Code != -32602 || !strings.Contains(notObject.Error.Message, "must be an object") {
+		t.Fatalf("non-object arguments were not rejected: %+v", notObject)
+	}
+	long := strings.Repeat("k", 30000)
+	many := `{"` + long + `":1,"a":1,"b":1,"c":1,"d":1,"e":1,"f":1}`
+	bounded := decode(call(many))
+	if bounded.Error == nil || bounded.Error.Code != -32602 || strings.Contains(bounded.Error.Message, strings.Repeat("k", 97)) ||
+		!strings.Contains(bounded.Error.Message, "and 2 more") {
+		t.Fatalf("unknown-argument message is not bounded: %.300s", bounded.Error.Message)
+	}
+	for _, arguments := range []string{`{}`, `null`, ""} {
+		ok := decode(call(arguments))
+		if ok.Error != nil || ok.Result == nil || len(ok.Result.Content) != 1 {
+			t.Fatalf("arguments %q should be accepted: %+v", arguments, ok)
+		}
+	}
+}

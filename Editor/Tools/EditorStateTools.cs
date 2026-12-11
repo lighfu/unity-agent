@@ -19,11 +19,23 @@ namespace AjisaiFlow.UnityAgent.Editor.Tools
     public static class EditorStateTools
     {
         /// <summary>
-        /// Upper bound for any tool that blocks waiting. The MCP transport gives up on a call at
-        /// 120 s (AgentMCPServer.DefaultCallTimeoutMs), so a longer wait can never deliver a
-        /// result — it just leaves work running after the caller has stopped listening.
+        /// Just under the MCP transport's own bound: the server and the Bridge give up on a call at
+        /// 120 s (AgentMCPServer.DefaultCallTimeoutMs). This is NOT a wait cap for tools — MCP
+        /// clients stop listening long before 120 s. Use <see cref="MaxClientWaitSeconds"/> for any
+        /// tool that blocks waiting (#33).
         /// </summary>
         internal const int MaxToolSeconds = 110;
+
+        /// <summary>Upper bound for any tool call that blocks waiting (#33). See <see cref="ClientWait.MaxSeconds"/>.</summary>
+        internal const int MaxClientWaitSeconds = ClientWait.MaxSeconds;
+
+        /// <summary>
+        /// Clamps a requested wait to the client's patience and explains a cut on a 'note:' line.
+        /// See <see cref="ClientWait.Clamp"/>, which lives Unity-free so the harness can test it.
+        /// </summary>
+        internal static int ClampClientWait(int requested, string parameter, string continueHint, out string note,
+                                            int budget = MaxClientWaitSeconds)
+            => ClientWait.Clamp(requested, parameter, continueHint, out note, budget);
 
         [AgentTool(@"Report the current Unity Editor runtime state.
 Use to distinguish Edit mode vs Play mode before running Play-mode-only tools
@@ -76,7 +88,13 @@ main-thread tick, not from this instant. 'snapshotAge' says how stale that is, a
 most useful number here: an age of seconds means the main thread is blocked, whatever the
 snapshot claims. An age near zero means the editor is healthy and the values are current.
 
-modalDialog is read live from the OS, so it is accurate even while everything else is frozen.")]
+modalDialog is read live from the OS, so it is accurate even while everything else is frozen.
+
+windowState is also read live from the OS: foreground (a window of this Unity process has focus),
+background, minimized, or unknown (not Windows, or the window could not be identified). A
+backgrounded or minimized editor may tick slowly or not at all, so when the main thread stalls with
+no tool running and windowState is background/minimized, the verdict says so. This tool never
+changes focus itself; BringUnityToForeground does, and takes the user's focus.")]
         public static string GetEditorState()
         {
             MainThreadWatchdog.ReadSnapshot(
@@ -86,6 +104,9 @@ modalDialog is read live from the OS, so it is accurate even while everything el
             var readiness = MainThreadWatchdog.ReadReadiness();
             int stalledMs = readiness.MainThreadAgeMs ?? 0;
             bool hasModal = readiness.ModalDescription != null;
+            // Live from the OS like modalDialog (#38): a backgrounded editor may stop ticking, and that
+            // stall is otherwise indistinguishable from a reload, an import or a wedged tool.
+            string windowState = EditorWindowState.Read();
 
             // A tick is scheduled ~100 Hz, so anything past a couple of hundred ms already means the
             // main thread is inside something. One second is a generous line between "a normal frame"
@@ -106,6 +127,7 @@ modalDialog is read live from the OS, so it is accurate even while everything el
             sb.AppendLine($"importing: {(everPumped ? importing.ToString() : "unknown")}");
             sb.AppendLine($"playMode: {playMode}");
             sb.AppendLine($"modalDialog: {readiness.ModalDescription ?? "(none)"}");
+            sb.AppendLine($"windowState: {windowState}");
             sb.AppendLine($"inFlightTool: {inFlightTool ?? "(none)"}");
             sb.AppendLine($"autoRefresh: {autoRefresh ?? "unknown (not sampled yet)"}");
             // Auto-answer state travels with the editor state so an unattended run's log shows
@@ -117,6 +139,10 @@ modalDialog is read live from the OS, so it is accurate even while everything el
             // started it has already returned), which would otherwise read as an unexplained stall.
             string buildTest = VRChatBuildTestTools.DescribeRunningForEditorState();
             if (buildTest != null) sb.AppendLine($"vrchatBuildTest: {buildTest}");
+            // Same for an upload job (#33): UploadVRChatAvatar / UploadVRChatWorld has returned its
+            // jobId, and the SDK build that follows holds the main thread with no tool in flight.
+            string upload = VRChatUploadTools.DescribeUploadForEditorState();
+            if (upload != null) sb.AppendLine($"vrchatUpload: {upload}");
 
             sb.Append("verdict: ");
             if (readiness.Status == "dialog_wait")
@@ -128,15 +154,36 @@ modalDialog is read live from the OS, so it is accurate even while everything el
                      readiness.Status == "play_mode_transition" || hasModal || !everPumped)
             {
                 sb.Append(readiness.Reason);
+                if (EditorWindowState.WantsProgressHint(readiness.Status, everPumped, compiling, importing))
+                {
+                    // A stale snapshot (stalled compile/import behind a progress window, or the compilation
+                    // event with no tick since) means a queued PumpEditorUpdates could not start.
+                    bool mainThreadFresh = everPumped && stalledMs < MainThreadWatchdog.ReadyTickThresholdMs;
+                    string progressHint = EditorWindowState.ProgressHint(windowState, mainThreadFresh);
+                    if (progressHint != null) sb.Append(progressHint);
+                }
             }
             else if (readiness.Status == "busy" && inFlightTool != null)
             {
-                sb.Append($"the main thread is inside '{inFlightTool}'. This is a slow tool, not a wedge — wait for it.");
+                sb.Append($"the main thread is inside '{inFlightTool}'. This is a slow tool, not a wedge — wait for it. " +
+                          "If it came over MCP, GetToolCallResult (no callId) lists it with its callId and state; do not run it again.");
             }
             else if (readiness.Status == "busy" && buildTest != null)
             {
                 sb.Append("the main thread is inside the VRChat SDK Build & Test (vrchatBuildTest above). This is the build, not a wedge — " +
                           "GetVRChatBuildTestResult(waitSeconds=...) reports when it ends.");
+            }
+            else if (readiness.Status == "busy" && upload != null)
+            {
+                sb.Append("the main thread is inside the VRChat SDK build/upload (vrchatUpload above). This is the upload, not a wedge — " +
+                          "GetVRChatAvatarUploadResult / GetVRChatWorldUploadResult (waitSeconds=...) reports when it ends.");
+            }
+            else if (readiness.Status == "busy" && everPumped && inFlightTool == null && buildTest == null && upload == null &&
+                     stalledMs >= MainThreadWatchdog.ReadyTickThresholdMs && EditorWindowState.IsBehind(windowState))
+            {
+                // Hedged: the background/stall link has been observed, not proven. Recommend only —
+                // BringUnityToForeground takes the user's focus, so it is never called from here.
+                sb.Append(EditorWindowState.StallHint(windowState, stalledMs));
             }
             else
             {
@@ -184,10 +231,11 @@ modalDialog is read live from the OS, so it is accurate even while everything el
         [AgentTool(@"Block until Unity finishes compiling / importing, then report any errors that
 appeared while waiting. Replaces polling GetPlayModeState and guessing from isCompiling.
 
-timeoutSeconds: give up after this long (default 60) and report what state Unity is in.
-  Clamped so that settleSeconds + timeoutSeconds stays under 110 s, because the MCP transport
-  abandons a call at 120 s — waiting longer than that cannot produce a result, it only leaves a
-  coroutine polling after the caller has given up.
+timeoutSeconds: give up after this long (default 45) and report what state Unity is in.
+  settleSeconds + timeoutSeconds is capped at 50 s, because MCP clients abandon a call at about
+  60 s — a longer wait cannot deliver its result, it only leaves a coroutine polling after the
+  caller has given up. When the value is cut, the result says so on a 'note:' line. Longer waits
+  are done by calling again (settleSeconds:0) while the result still says TIMEOUT.
 
 settleSeconds: before concluding 'nothing to wait for', keep watching this long for a compile to
   START (default 3, max 30). Both AssetDatabase.Refresh and CompilationPipeline.RequestScriptCompilation
@@ -204,6 +252,8 @@ The reliable pattern after editing scripts is:
   2. trigger the work with RefreshAssetDatabase
   3. reconnect, then call CompareAssemblyBaseline (did the DLL actually get rebuilt?) and
      GetConsoleLogs(severity:'error', sinceIndex: <that index>)
+Or do steps 1-3 in one call with ApplyScriptChanges: it returns RUNNING with a resumeId before the
+reload, follows the compile across it, and gives one verdict (LOADED / COMPILE_FAILED / NOT_IMPORTED).
 This tool is for the common case: confirming the editor is idle and clean before doing more work,
 and waiting out an asset import that does not reload the domain.
 
@@ -217,13 +267,25 @@ is compiling because nothing was imported. A backgrounded editor imports nothing
 with Auto Refresh off it does not import even on focus. This tool reports the Auto Refresh setting
 and waits out a settle window for exactly that reason. If it still reports idle after you edited
 scripts, make Unity notice them with RefreshAssetDatabase.")]
-        public static IEnumerator WaitForCompilation(int timeoutSeconds = 60, string assemblyName = "", int settleSeconds = 3)
+        public static IEnumerator WaitForCompilation(int timeoutSeconds = 45, string assemblyName = "", int settleSeconds = 3)
         {
+            const int MaxSettleSeconds = 30;
+            string settleNote = null;
             if (settleSeconds < 0) settleSeconds = 0;
-            if (settleSeconds > 30) settleSeconds = 30;
-            if (timeoutSeconds <= 0) timeoutSeconds = 60;
-            if (timeoutSeconds > MaxToolSeconds - settleSeconds)
-                timeoutSeconds = Math.Max(1, MaxToolSeconds - settleSeconds);
+            if (settleSeconds > MaxSettleSeconds)
+            {
+                settleNote = $"note: settleSeconds={settleSeconds} was capped at {MaxSettleSeconds} s (the maximum).";
+                settleSeconds = MaxSettleSeconds;
+            }
+            if (timeoutSeconds <= 0) timeoutSeconds = 45;
+            // One call must end before the MCP client gives up on it (#33): the settle window and
+            // the wait share the 50 s budget, and a longer wait is a second call.
+            timeoutSeconds = Math.Max(1, ClampClientWait(timeoutSeconds, "timeoutSeconds",
+                "settleSeconds + timeoutSeconds must fit in 50 s; call WaitForCompilation again to keep waiting.",
+                out string timeoutNote, MaxClientWaitSeconds - settleSeconds));
+            string note = settleNote == null ? timeoutNote
+                : timeoutNote == null ? settleNote
+                : settleNote + "\n" + timeoutNote;
 
             int baseline = ConsoleTools.GetEntryCount();
             int sinceIndex = baseline > 0 ? baseline - 1 : -1;
@@ -255,13 +317,15 @@ scripts, make Unity notice them with RefreshAssetDatabase.")]
 
             double waited = EditorApplication.timeSinceStartup - start;
             var sb = new StringBuilder();
+            if (note != null) sb.AppendLine(note);
 
             if (timedOut)
             {
                 sb.AppendLine($"TIMEOUT after {waited:F1}s (limit {timeoutSeconds}s). Unity is still busy:");
                 sb.AppendLine($"  isCompiling: {EditorApplication.isCompiling}");
                 sb.AppendLine($"  isUpdating: {EditorApplication.isUpdating}");
-                sb.Append("Raise timeoutSeconds, or check the editor for a modal dialog blocking progress.");
+                sb.Append("Call WaitForCompilation again (settleSeconds:0) to keep waiting, " +
+                          "or check GetEditorState for a modal dialog.");
                 yield return sb.ToString();
                 yield break;
             }
@@ -388,7 +452,8 @@ refreshFirst (default true, 'recompile' only): import changed files before askin
 
 This call cannot tell you whether a compile actually happened — it returns as soon as the request is
 queued, and the compile plus domain reload outlive the connection. Bracket it with
-RecordAssemblyBaseline / CompareAssemblyBaseline if you need proof.
+RecordAssemblyBaseline / CompareAssemblyBaseline if you need proof. To import edited scripts and
+confirm the new code is loaded in one call, use ApplyScriptChanges instead of mode 'recompile'.
 
 Pass confirm=true to proceed. The MCP bridge will briefly disconnect during the reload, and
 unsaved EditorWindow state that isn't [SerializeField] will be lost. Cannot run while in Play mode
@@ -437,7 +502,7 @@ or while Unity is already compiling/updating.")]
 
                     CompilationPipeline.RequestScriptCompilation();
                     return "Success: " + refreshNote
-                        + "RequestScriptCompilation queued; Unity starts the compile on a later editor tick and reloads the domain afterwards, briefly disconnecting the MCP bridge. This call cannot observe the outcome — confirm with CompareAssemblyBaseline.";
+                        + "RequestScriptCompilation queued; Unity starts the compile on a later editor tick and reloads the domain afterwards, briefly disconnecting the MCP bridge. This call cannot observe the outcome — confirm with CompareAssemblyBaseline, or next time use ApplyScriptChanges, which imports, follows the compile and reload, and returns one verdict.";
                 }
                 default:
                     return $"Error: Unknown mode '{mode}'. Expected 'reload' or 'recompile'.";

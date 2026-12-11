@@ -15,10 +15,12 @@ namespace AjisaiFlow.UnityAgent.Editor.Tools
     /// <summary>
     /// Fire-and-poll execution for editor scripts that outlive a single MCP call.
     ///
-    /// The transport abandons a call at 120 s (AgentMCPServer.DefaultCallTimeoutMs). Work that
-    /// takes longer still completes — the editor keeps running it — but the caller never learns
-    /// the result, so agents resort to writing results to a file and reading them back. These two
-    /// tools remove that detour: start the work, get an id, poll for the outcome.
+    /// MCP clients abandon a call at about 60 s (Claude Code: exactly 60.0 s), and the transport
+    /// itself at 120 s (AgentMCPServer.DefaultCallTimeoutMs). Work that takes longer still
+    /// completes — the editor keeps running it — but the caller never learns the result, so agents
+    /// resort to writing results to a file and reading them back. These two tools remove that
+    /// detour: start the work, get an id, poll for the outcome. One poll waits at most
+    /// EditorStateTools.MaxClientWaitSeconds (50 s); a longer wait is another poll (#33).
     ///
     /// What this does NOT do is move work off the main thread. Unity's API is main-thread only, so
     /// a long synchronous script still blocks the editor for its whole duration; the difference is
@@ -76,9 +78,9 @@ namespace AjisaiFlow.UnityAgent.Editor.Tools
         [AgentTool(@"Start a C# editor script and return immediately with a job id, instead of holding
 the MCP call open until it finishes.
 
-Use this when the work may take longer than ~100 s — bulk conversions, mass reimports, anything
-that has previously come back as 'Timeout'. The transport gives up at 120 s while the editor keeps
-working, so without this the result is simply unreachable.
+Use this when the work may take longer than ~50 s (MCP clients often abandon a call at 60 s) — bulk
+conversions, mass reimports, anything that has previously come back as 'Timeout'. The client gives up
+while the editor keeps working, so without this the result is simply unreachable.
 
 Compilation happens SYNCHRONOUSLY here: a compile error comes back from this call, not from
 GetJobResult. Only execution is deferred. Arguments are identical to RunEditorScript.
@@ -90,15 +92,24 @@ Shape of the script matters:
   return <IEnumerator>;        pumped one step per editor tick. The editor stays responsive and
                                GetJobResult can report how many steps have run. Prefer this.
 
-The iterator goes in `members`, NOT in `code`: the compiler used here rejects local functions, so a
-method cannot be declared inside the script body. Write bare 'IEnumerator' nowhere — the default usings
-open System.Collections.Generic but not System.Collections, so an unqualified IEnumerator binds to the
-generic one and fails. Spell it in full:
+The iterator can be a local function in `code` (scripts compile as C# 9.0) or a static method in
+`members`. Use `members` if a compile error reports the fallback compiler, which has no local functions.
+`yield` cannot appear directly in `code`, because Execute() returns object. Write bare 'IEnumerator'
+nowhere — the default usings open System.Collections.Generic but not System.Collections, so an
+unqualified IEnumerator binds to the generic one and fails. Spell it in full:
+
+  code    = ""System.Collections.IEnumerator Steps() {
+               for (int i = 0; i < 100; i++) { DoOne(i); yield return null; }
+               yield return ""done: 100 items"";   // a yielded string finishes the job with that value
+             }
+             return Steps();""
+
+or, with the iterator in members:
 
   code    = ""return Steps();""
   members = ""static System.Collections.IEnumerator Steps() {
                  for (int i = 0; i < 100; i++) { DoOne(i); yield return null; }
-                 yield return ""done: 100 items"";   // a yielded string finishes the job with that value
+                 yield return ""done: 100 items"";
                }""
 
 timeoutSeconds: abandon the job after this long (default 600, max 3600). A synchronous script
@@ -160,7 +171,7 @@ Same risk tier as RunEditorScript: this is arbitrary code execution.",
             // has spent the wait believing this was the only way to do it.
             return $"jobId: {receipt.Id}\nstate: queued (starts after a few editor ticks)\n" +
                    $"timeoutSeconds: {timeoutSeconds}\n" +
-                   $"Poll with GetJobResult(jobId:'{receipt.Id}')." +
+                   $"Poll with GetJobResult(jobId:'{receipt.Id}', waitSeconds:50)." +
                    ScriptExecutionTools.DescribeToolOverlap(code);
         }
 
@@ -170,7 +181,8 @@ Reports whether the job is done, what it returned or threw, how long it ran, and
 messages logged while it was running.
 
 waitSeconds: block up to this long for the job to finish before answering (default 0 = answer
-  immediately). Capped so the call cannot outlive the MCP transport's own 120 s limit.
+  immediately). Capped at 50 s: MCP clients commonly abandon a call after 60 s. Call again with
+  waitSeconds:50 until done. A capped value is reported on a 'note:' line.
 
 The console excerpt is a time window, not a capture: anything else that logged while the job ran
 appears too. Treat it as context, not as the job's own output — use the return value for that.
@@ -187,13 +199,15 @@ synchronous script occupies the editor's main thread.")]
                 yield break;
             }
 
-            if (waitSeconds > 0)
+            int wait = EditorStateTools.ClampClientWait(waitSeconds, "waitSeconds",
+                "Call GetJobResult again to keep waiting.", out string note);
+            if (wait > 0)
             {
-                double deadline = EditorApplication.timeSinceStartup + Math.Min(waitSeconds, EditorStateTools.MaxToolSeconds);
+                double deadline = EditorApplication.timeSinceStartup + wait;
                 while (receipt.IsPending && EditorApplication.timeSinceStartup < deadline) yield return null;
             }
 
-            yield return Describe(receipt);
+            yield return WithNote(Describe(receipt), note);
         }
 
         internal static Func<string> MatchOffMainThread(string jobId, int waitSeconds)
@@ -201,14 +215,15 @@ synchronous script occupies the editor's main thread.")]
             return () =>
             {
                 if (!TryFindReceipt(jobId, out var receipt, out string error)) return error;
-                int waitMs = Math.Min(Math.Max(0, waitSeconds), EditorStateTools.MaxToolSeconds) * 1000;
+                int waitMs = EditorStateTools.ClampClientWait(waitSeconds, "waitSeconds",
+                    "Call GetJobResult again to keep waiting.", out string note) * 1000;
                 var clock = Stopwatch.StartNew();
                 lock (_receiptLock)
                 {
                     long remainingMs;
                     while (receipt.IsPending && (remainingMs = waitMs - clock.ElapsedMilliseconds) > 0)
                         Monitor.Wait(_receiptLock, (int)remainingMs);
-                    return Describe(receipt);
+                    return WithNote(Describe(receipt), note);
                 }
             };
         }
@@ -225,6 +240,9 @@ synchronous script occupies the editor's main thread.")]
                 return false;
             }
         }
+
+        /// <summary>Appends the wait-cap note (#33) on its own line when there is one.</summary>
+        static string WithNote(string text, string note) => note == null ? text : text + "\n" + note;
 
         static double ElapsedSeconds(long start, long end) => (double)(end - start) / Stopwatch.Frequency;
 

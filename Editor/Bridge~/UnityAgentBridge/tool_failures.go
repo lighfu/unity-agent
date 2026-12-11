@@ -12,6 +12,8 @@ type toolFailure struct {
 	Suggestions []string          `json:"suggestions"`
 	Detail      string            `json:"detail,omitempty"`
 	Reservation *unityLeaseStatus `json:"reservation,omitempty"`
+	CallID      string            `json:"callId,omitempty"`    // ledger id of the call (#37)
+	CallState   string            `json:"callState,omitempty"` // its state when this reply was written
 }
 
 func effectiveToolName(tool string, arguments json.RawMessage) string {
@@ -39,7 +41,9 @@ func protocolToolFailure(tool string, res callResult) toolFailure {
 		suggestion = "Check the required arguments and their types with DescribeUnityTool."
 	case -32002:
 		suggestion = "Inspect editor and dialog state with GetEditorState and AnswerModalDialog with dryRun=true."
-	case -32001, errCodeInterrupted:
+	case -32001:
+		suggestion = "Read the outcome with GetToolCallResult(callId) before retrying; the call is not retried automatically."
+	case errCodeInterrupted:
 		suggestion = "Check GetUnityConnectionStatus and verify whether the original operation completed before retrying."
 	case errCodeLeaseConflict:
 		suggestion = "Check GetUnityLeaseStatus. Supply your current credential or wait for the reservation and outstanding calls to finish."
@@ -51,5 +55,6 @@ func protocolToolFailure(tool string, res callResult) toolFailure {
 			suggestions = append(suggestions, strings.TrimSpace(name))
 		}
 	}
-	return toolFailure{Kind: "json_rpc", Tool: tool, Reason: strings.TrimSpace(reason), Suggestions: suggestions, Detail: res.Data, Reservation: res.LeaseStatus}
+	return toolFailure{Kind: "json_rpc", Tool: tool, Reason: strings.TrimSpace(reason), Suggestions: suggestions, Detail: res.Data, Reservation: res.LeaseStatus,
+		CallID: res.CallID, CallState: res.CallState}
 }

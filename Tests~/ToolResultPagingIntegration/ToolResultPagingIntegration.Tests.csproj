@@ -9,6 +9,7 @@
   <ItemGroup>
     <Compile Include="../../SDK/AgentToolAttribute.cs" Link="AgentToolAttribute.cs" />
     <Compile Include="../../Editor/ToolInfra/ToolRegistry.cs" Link="ToolRegistry.cs" />
+    <Compile Include="../../Editor/ToolInfra/TargetArgumentAliases.cs" Link="TargetArgumentAliases.cs" />
     <Compile Include="../../Editor/MCP/SimpleJson.cs" Link="SimpleJson.cs" />
     <Compile Include="../../Editor/MCP/MCPToolFailure.cs" Link="MCPToolFailure.cs" />
     <Compile Include="../../Editor/MCP/ToolResultPager.cs" Link="ToolResultPager.cs" />
@@ -18,6 +19,9 @@
     <Compile Include="../../Editor/MCP/AgentMCPServer.Handlers.cs" Link="Handlers.cs" />
     <Compile Include="../../Editor/MCP/MCPHttpProtocol.cs" Link="MCPHttpProtocol.cs" />
     <Compile Include="../../Editor/MCP/ListenerThreadTools.cs" Link="ListenerThreadTools.cs" />
+    <Compile Include="../../Editor/MCP/MCPRiskLimit.cs" Link="MCPRiskLimit.cs" />
+    <Compile Include="../../Editor/MCP/ClientWait.cs" Link="ClientWait.cs" />
+    <Compile Include="../../Editor/MCP/ToolCallLedger.cs" Link="ToolCallLedger.cs" />
     <Compile Include="../../Editor/MCP/AgentMCPBridgeClient.cs" Link="BridgeClient.cs" />
     <Compile Include="../../Editor/Tools/ToolResultTools.cs" Link="ToolResultTools.cs" />
   </ItemGroup>

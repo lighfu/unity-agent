@@ -51,6 +51,72 @@ namespace AjisaiFlow.UnityAgent.Editor.MCP
         public bool Cancelled { get; private set; }
 
         /// <summary>
+        /// This call's entry in the MCP call ledger (#37), or null for a call that is not tracked
+        /// (harness or legacy paths; those keep the old <see cref="Cancelled"/> semantics).
+        /// </summary>
+        internal ToolCallLedger.Record Record { get; private set; }
+
+        /// <summary>The ledger id ("c&lt;nanos&gt;-&lt;n&gt;"), or null when untracked.</summary>
+        public string CallId => Record?.CallId;
+
+        internal void AttachRecord(ToolCallLedger.Record record) { Record = record; }
+
+        bool _timedOutWithoutRecord;
+
+        /// <summary>
+        /// The pump's gate before executing: false when the call was aborted while still queued,
+        /// so it must not run. Marks a tracked call as running.
+        /// </summary>
+        internal bool TryBeginExecution() => Record != null ? ToolCallLedger.TryStart(Record) : !Cancelled;
+
+        /// <summary>
+        /// The caller stopped waiting. A call still queued is aborted when
+        /// <paramref name="abortIfQueued"/> is set (then it fails with "Cancelled", as before); a
+        /// running call keeps running and its outcome goes to the ledger. Untracked calls fall back
+        /// to <see cref="Cancel"/> for a timeout.
+        /// </summary>
+        internal ToolCallLedger.CallState StopWaiting(ToolCallLedger.StopReason reason, bool abortIfQueued)
+        {
+            if (Record == null)
+            {
+                if (reason == ToolCallLedger.StopReason.Timeout || reason == ToolCallLedger.StopReason.ClientGone)
+                    _timedOutWithoutRecord = true;
+                if (_done.IsSet) return Error != null ? ToolCallLedger.CallState.Failed : ToolCallLedger.CallState.Succeeded;
+                if (!abortIfQueued) return ToolCallLedger.CallState.Running;
+                Cancel(); // legacy: an untracked call cannot tell queued from running
+                return ToolCallLedger.CallState.CancelledBeforeStart;
+            }
+            var state = ToolCallLedger.StopWaiting(Record, reason, abortIfQueued);
+            if (state == ToolCallLedger.CallState.CancelledBeforeStart)
+            {
+                Cancelled = true;
+                // Keeps the old stats / OnComplete behaviour of an aborted call. The ledger
+                // ignores this completion: the entry is already final.
+                if (!_done.IsSet) SetError("Cancelled");
+            }
+            return state;
+        }
+
+        /// <summary>The caller gave up because of a timeout or a lost client (not a detach).</summary>
+        internal bool CallerTimedOut
+        {
+            get
+            {
+                if (Record == null) return _timedOutWithoutRecord;
+                var stop = ToolCallLedger.GetStop(Record);
+                return stop == ToolCallLedger.StopReason.Timeout || stop == ToolCallLedger.StopReason.ClientGone;
+            }
+        }
+
+        /// <summary>Fails a call that never started (server stop); the ledger records cancelled_before_start.</summary>
+        internal void AbortBeforeStart(string message)
+        {
+            ToolCallLedger.AbortBeforeStart(Record);
+            Cancelled = true;
+            if (!_done.IsSet) SetError(message);
+        }
+
+        /// <summary>
         /// Bridge モードで使う識別子。bridge 内部の pending id を持ち回り、結果送信時に
         /// レスポンスメッセージへタグ付けするために <see cref="AgentMCPBridgeClient"/> が参照する。
         /// InProc モードでは null。
@@ -111,32 +177,29 @@ namespace AjisaiFlow.UnityAgent.Editor.MCP
         }
 
         /// <summary>
-        /// スキーマにない引数が渡されていた場合の警告文 (<see cref="Invoker"/> が設定)。
-        /// <see cref="SetResult"/> / <see cref="SetError"/> が本文の先頭に差し込む。
-        ///
-        /// 結果を確定させる経路が同期・非同期コルーチン・ユーザー選択待ちの 3 つあり、
-        /// どこを通っても必ず付くようにここで一元化している。エラー側にも付けるのは、
-        /// 無視された引数が原因でエラーになるケース (別ランチャーを見に行って
-        /// 「Mode not found」) こそ、この情報が要るため。
+        /// 対象引数の別名を読み替えたときの通知 ("Info: 'goName' was read as 'gameObjectName'.", #36)。
+        /// <see cref="Invoker"/> が引数バインド時に設定し、<see cref="SetResult"/> / <see cref="SetError"/> が
+        /// 本文の先頭に差し込む。結果を確定させる経路 (同期・非同期コルーチン・ユーザー選択待ち) の
+        /// どこを通っても付くよう、ここで一元化している。失敗判定とエラー理由は差し込む前の本文で行う。
         /// </summary>
-        public string ArgumentWarning { get; set; }
+        internal string ArgumentNotice { get; set; }
 
-        /// <summary>警告があれば本文の先頭に差し込む。</summary>
-        string WithArgumentWarning(string body)
+        string WithArgumentNotice(string body)
         {
-            if (string.IsNullOrEmpty(ArgumentWarning)) return body ?? "";
-            return ArgumentWarning + "\n\n" + (body ?? "");
+            if (string.IsNullOrEmpty(ArgumentNotice)) return body ?? "";
+            return ArgumentNotice + "\n\n" + (body ?? "");
         }
 
         public void SetResult(string text)
         {
-            string body = WithArgumentWarning(text);
+            string body = WithArgumentNotice(text);
             ToolFailure = MCPToolFailure.FromText(ToolName, text);
             bool failed = ToolFailure != null;
             RecordStats(body.Length, failed);
             ResultText = failed ? ToolResultRequest.FormatError(ToolName, body, _resultOptions)
                 : ToolResultRequest.Format(ToolName, body, _resultOptions);
             AgentMCPServer.RaiseCallFinish(ToolName, body, failed);
+            ToolCallLedger.CompleteSuccess(Record, body, ToolFailure, ImageBytes, ImageMimeType);
             _done.Set();
             try { OnComplete?.Invoke(this); } catch { }
         }
@@ -155,13 +218,14 @@ namespace AjisaiFlow.UnityAgent.Editor.MCP
         public void SetError(string message, string data = null, int code = -32000, bool executionFailure = false)
         {
             RecordStats(0, true);
-            string fullError = WithArgumentWarning(message ?? "Unknown error");
+            string fullError = WithArgumentNotice(message ?? "Unknown error");
             ErrorReason = MCPToolFailure.FirstLine(message);
             Error = ToolResultRequest.FormatError(ToolName, fullError, _resultOptions);
             ErrorData = ToolResultRequest.FormatError(ToolName + ".errorData", data ?? "", _resultOptions);
             ErrorCode = code;
             if (executionFailure) ToolFailure = MCPToolFailure.Execution(ToolName, message, ErrorData);
             AgentMCPServer.RaiseCallFinish(ToolName, fullError, true);
+            ToolCallLedger.CompleteError(Record, fullError, data, code, ToolFailure);
             _done.Set();
             try { OnComplete?.Invoke(this); } catch { }
         }
@@ -209,22 +273,53 @@ namespace AjisaiFlow.UnityAgent.Editor.MCP
 
         internal static bool IsReader(string name) => string.Equals(name, ReaderName, StringComparison.OrdinalIgnoreCase);
 
+        static readonly string[] ExecuteEnvelopeArguments = { "name", "arguments", "resultOffset", "resultLimit", "resultMaxChars", "detachAfterSeconds" };
+
+        /// <summary>
+        /// Upper bound of ExecuteUnityTool's detachAfterSeconds (#37): below the 120 s transport limit,
+        /// so a detach always answers before the hard timeout. Must match maxDetachAfterSeconds (main.go).
+        /// </summary>
+        internal const int MaxDetachAfterSeconds = 110;
+
+        /// <summary>
+        /// Rejects ExecuteUnityTool envelope keys other than name / arguments / result* / detachAfterSeconds, whatever the
+        /// target's Risk (#35). Case-sensitive because the envelope is read case-sensitively, so a
+        /// case variant such as "Name" is rejected with a did-you-mean instead of being dropped.
+        /// </summary>
         internal static string ValidateExecuteEnvelope(JNode args)
+            => Invoker.CheckKnownArguments("ExecuteUnityTool", args, ExecuteEnvelopeArguments, ignoreCase: false,
+                suffix: " Pass tool-specific arguments inside 'arguments'.");
+
+        /// <summary>
+        /// An argument key as quoted in an error message: absurdly long keys are cut at 96 chars so a
+        /// rejection cannot echo an unbounded key back to the caller.
+        /// </summary>
+        internal static string PreviewKey(string key)
         {
-            foreach (string key in args.Keys)
-                if (key != "name" && key != "arguments" && key != "resultOffset" && key != "resultLimit" && key != "resultMaxChars")
-                    return $"Unknown ExecuteUnityTool argument '{key}'. Accepted: name, arguments, resultOffset, resultLimit, resultMaxChars. Pass tool-specific arguments inside 'arguments'.";
-            return null;
+            if (key == null) return "";
+            return key.Length > 96 ? key.Substring(0, 96) + "…" : key;
         }
 
+        /// <summary>
+        /// Both transports (the Invoker via <see cref="PendingCall.ConfigureResultPaging"/>, and the
+        /// listener threads via ListenerThreadTools.MatchResult) come through here first, so the
+        /// envelope check below covers every ExecuteUnityTool call before anything runs.
+        /// </summary>
         internal static bool TryGetOptions(string toolName, JNode args, out Options options, out string error)
         {
             options = Options.Default;
             error = null;
             if (toolName != "ExecuteUnityTool") return ValidateReader(toolName, args, out error);
+            error = ValidateExecuteEnvelope(args);
+            if (error != null) return false;
             if (!ReadInteger(args, "resultOffset", 0, out int offset, out error)
                 || !ReadInteger(args, "resultLimit", ToolResultPager.DefaultLimit, out int limit, out error)
                 || !ReadInteger(args, "resultMaxChars", ToolResultPager.DefaultMaxChars, out int maxChars, out error)) return false;
+            if (!ReadInteger(args, "detachAfterSeconds", 0, out int detach, out error) || detach < 0 || detach > MaxDetachAfterSeconds)
+            {
+                error = $"Error: detachAfterSeconds must be an integer between 0 and {MaxDetachAfterSeconds}.";
+                return false;
+            }
             error = ToolResultPager.Validate(offset, limit, maxChars);
             if (error != null)
             {
@@ -233,6 +328,17 @@ namespace AjisaiFlow.UnityAgent.Editor.MCP
             }
             options = new Options(offset, limit, maxChars);
             return ValidateReader(args?["name"].AsString, args?["arguments"], out error);
+        }
+
+        /// <summary>
+        /// ExecuteUnityTool's detachAfterSeconds (0 = wait for completion). Already validated by
+        /// <see cref="TryGetOptions"/>; any other tool, or an unreadable value, reads 0.
+        /// </summary>
+        internal static int DetachAfterSeconds(string toolName, JNode args)
+        {
+            if (toolName != "ExecuteUnityTool") return 0;
+            return ReadInteger(args, "detachAfterSeconds", 0, out int seconds, out _) && seconds > 0
+                ? Math.Min(seconds, MaxDetachAfterSeconds) : 0;
         }
 
         internal static bool ValidateReader(string name, JNode args, out string error)
@@ -256,8 +362,7 @@ namespace AjisaiFlow.UnityAgent.Editor.MCP
                         || string.Equals(key, "offset", StringComparison.OrdinalIgnoreCase)
                         || string.Equals(key, "limit", StringComparison.OrdinalIgnoreCase)
                         || string.Equals(key, "maxChars", StringComparison.OrdinalIgnoreCase)) continue;
-                    string preview = key.Length > 96 ? key.Substring(0, 96) + "…" : key;
-                    error = $"Error: Unknown argument '{preview}' for ReadUnityToolResultPage. Valid keys: resultId, offset, limit, maxChars.";
+                    error = $"Error: Unknown argument '{PreviewKey(key)}' for ReadUnityToolResultPage. Valid keys: resultId, offset, limit, maxChars.";
                     return false;
                 }
             }
@@ -294,7 +399,7 @@ namespace AjisaiFlow.UnityAgent.Editor.MCP
             return true;
         }
 
-        static string ResolveKey(JNode args, string key, bool ignoreCase, out string error)
+        internal static string ResolveKey(JNode args, string key, bool ignoreCase, out string error)
         {
             error = null;
             if (args == null) return null;

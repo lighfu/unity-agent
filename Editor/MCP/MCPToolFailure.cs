@@ -34,10 +34,22 @@ namespace AjisaiFlow.UnityAgent.Editor.MCP
                 -32601 => "Find the correct tool with SearchUnityTool.",
                 -32602 => "Check the required arguments and their types with DescribeUnityTool.",
                 -32002 => "Use GetEditorState and AnswerModalDialog with dryRun=true to inspect a blocking dialog.",
-                -32001 => "Check the Editor state and verify whether the original operation completed before retrying.",
+                -32001 => "Read the outcome with GetToolCallResult(callId) (ExecuteUnityTool name='GetToolCallResult') before retrying; the call is not retried automatically.",
                 _ => "Check the tool settings, Editor state and Console before retrying.",
             };
             return Create("json_rpc", tool, reason, suggestion, detail);
+        }
+
+        /// <summary>
+        /// Adds the ledger's callId and state (#37) to a failure object, so a client can read them
+        /// without parsing the detail text. Returns the failure unchanged when there is no callId.
+        /// </summary>
+        internal static JNode WithCall(JNode failure, string callId, string state)
+        {
+            if (failure?.AsObject == null || string.IsNullOrEmpty(callId)) return failure;
+            failure.AsObject["callId"] = JNode.Str(callId);
+            if (!string.IsNullOrEmpty(state)) failure.AsObject["callState"] = JNode.Str(state);
+            return failure;
         }
 
         internal static JNode Result(JNode content, JNode failure)

@@ -27,6 +27,12 @@ namespace AjisaiFlow.UnityAgent.Editor.MCP
         const int MaxRequestBodyBytes = 2 * 1024 * 1024; // 2MB
         const int DefaultCallTimeoutMs = 120_000;
 
+        /// <summary>
+        /// How long tools/call waits for a queued call before answering -32001 with its callId (#37).
+        /// A field only so the regression harness can shorten it; production never changes it.
+        /// </summary>
+        internal static int CallTimeoutMs = DefaultCallTimeoutMs;
+
         const int MainThreadStallThresholdMs = MainThreadWatchdog.DefaultStallThresholdMs;
 
         /// <summary>
@@ -128,7 +134,7 @@ namespace AjisaiFlow.UnityAgent.Editor.MCP
             _listenerThread.Start();
 
             RegisterPump();
-            AgentLogger.Info(LogTag.MCP, $"MCP Server started at http://localhost:{port}{EndpointPath} (token.len={token?.Length ?? 0}, timeoutMs={DefaultCallTimeoutMs}, maxBody={MaxRequestBodyBytes})");
+            AgentLogger.Info(LogTag.MCP, $"MCP Server started at http://localhost:{port}{EndpointPath} (token.len={token?.Length ?? 0}, timeoutMs={CallTimeoutMs}, maxBody={MaxRequestBodyBytes})");
         }
 
         public void Stop()
@@ -147,7 +153,7 @@ namespace AjisaiFlow.UnityAgent.Editor.MCP
                 while (_pendingCalls.Count > 0)
                 {
                     var call = _pendingCalls.Dequeue();
-                    call.SetError("Server stopped before call could be dispatched.");
+                    call.AbortBeforeStart("Server stopped before call could be dispatched.");
                 }
             }
 
@@ -600,19 +606,27 @@ namespace AjisaiFlow.UnityAgent.Editor.MCP
                         }
                         if (fastWork != null)
                         {
-                            (string Text, JNode Failure) outcome;
+                            ListenerThreadTools.Outcome outcome;
                             try { outcome = fastWork(); }
                             catch (Exception ex)
                             {
                                 string detail = DeveloperMode.IsDevBuild ? ex.ToString() : ex.Message;
                                 string reason = $"{targetName} failed: {ex.Message}";
-                                outcome = (ToolResultRequest.FormatError(targetName, reason, resultOptions),
+                                outcome = new ListenerThreadTools.Outcome(ToolResultRequest.FormatError(targetName, reason, resultOptions),
                                     MCPToolFailure.Execution(targetName, reason, ToolResultRequest.FormatError(targetName + ".errorData", detail, resultOptions)));
                             }
                             TraceLog($"  tools/call fast-path tool={toolName} (off main thread)");
-                            WriteJsonRpcResult(resp, idNode, MCPToolFailure.Result(JNode.Arr(JNode.Obj(
-                                    ("type", JNode.Str("text")),
-                                    ("text", JNode.Str(outcome.Text)))), outcome.Failure));
+                            var fastContent = new List<JNode>
+                            {
+                                JNode.Obj(("type", JNode.Str("text")), ("text", JNode.Str(outcome.Text)))
+                            };
+                            // GetToolCallResult re-attaches the image of the call it reports (#37).
+                            if (outcome.ImageBytes != null && outcome.ImageBytes.Length > 0)
+                                fastContent.Add(JNode.Obj(
+                                    ("type", JNode.Str("image")),
+                                    ("data", JNode.Str(Convert.ToBase64String(outcome.ImageBytes))),
+                                    ("mimeType", JNode.Str(outcome.ImageMimeType ?? "image/png"))));
+                            WriteJsonRpcResult(resp, idNode, MCPToolFailure.Result(JNode.Arr(fastContent.ToArray()), outcome.Failure));
                             return;
                         }
 
@@ -631,22 +645,52 @@ namespace AjisaiFlow.UnityAgent.Editor.MCP
 
                         // argsJson は既に組み立て済みなので、長さを渡して PendingCall 側の再シリアライズを省く。
                         var pending = new PendingCall(toolName, args ?? JNode.Obj(), argsJson.Length);
+                        // Every queued call gets a callId and a ledger entry (#37), so a caller that
+                        // stops waiting can still read the outcome with GetToolCallResult.
+                        pending.AttachRecord(ToolCallLedger.Register(ToolCallLedger.NewCallId(), targetName, "inproc", argsJson.Length));
+                        string callId = pending.CallId;
                         int qdepth;
                         EnqueueCall(pending);
                         lock (_queueLock) { qdepth = _pendingCalls.Count; }
                         var sw = Stopwatch.StartNew();
-                        AgentLogger.Debug(LogTag.MCP, $"tools/call START tool={toolName} argsBytes={argsJson.Length} qdepth={qdepth}");
-                        TraceLog($"  tools/call start tool={toolName} argsBytes={argsJson.Length} qdepth={qdepth}");
+                        AgentLogger.Debug(LogTag.MCP, $"tools/call START tool={toolName} callId={callId} argsBytes={argsJson.Length} qdepth={qdepth}");
+                        TraceLog($"  tools/call start tool={toolName} callId={callId} argsBytes={argsJson.Length} qdepth={qdepth}");
 
-                        bool ok = pending.Wait(DefaultCallTimeoutMs);
+                        int detachSeconds = ToolResultRequest.DetachAfterSeconds(toolName, args);
+                        int timeoutMs = CallTimeoutMs;
+                        bool ok = pending.Wait(detachSeconds > 0 ? Math.Min(detachSeconds * 1000, timeoutMs) : timeoutMs);
                         sw.Stop();
+                        if (!ok && detachSeconds > 0)
+                        {
+                            // The caller asked for an early reply. Only the reply is early: the call is
+                            // neither cancelled nor dequeued, and its outcome goes to the ledger.
+                            var detachedState = pending.StopWaiting(ToolCallLedger.StopReason.Detached, abortIfQueued: false);
+                            if (!IsCompleted(detachedState))
+                            {
+                                string stateName = ToolCallLedger.StateName(pending.Record);
+                                AgentLogger.Info(LogTag.MCP, $"tools/call DETACHED tool={toolName} callId={callId} state={stateName} after {sw.ElapsedMilliseconds}ms");
+                                TraceLog($"  tools/call detached tool={toolName} callId={callId} state={stateName}");
+                                WriteJsonRpcResult(resp, idNode, MCPToolFailure.Result(JNode.Arr(JNode.Obj(
+                                    ("type", JNode.Str("text")),
+                                    ("text", JNode.Str(ToolCallLedger.DescribeDetached(targetName, callId, stateName, detachSeconds, ClientWait.MaxSeconds))))), null));
+                                return;
+                            }
+                            ok = pending.Wait(5000); // finished in the race: deliver the real result
+                        }
                         if (!ok)
                         {
-                            AgentLogger.Warning(LogTag.MCP, $"tools/call TIMEOUT tool={toolName} after {sw.ElapsedMilliseconds}ms (limit={DefaultCallTimeoutMs}ms)");
-                            WriteJsonRpcError(resp, idNode, -32001, "Timeout",
-                                $"Tool '{targetName}' did not complete within {DefaultCallTimeoutMs}ms.", targetName);
-                            pending.Cancel();
-                            return;
+                            // Stop waiting, but abort only a call that has not started. A running call
+                            // cannot be interrupted; it keeps running and its result is kept (#37).
+                            var timeoutState = pending.StopWaiting(ToolCallLedger.StopReason.Timeout, abortIfQueued: true);
+                            if (!IsCompleted(timeoutState) || !pending.Wait(5000))
+                            {
+                                string stateName = ToolCallLedger.StateName(pending.Record);
+                                AgentLogger.Warning(LogTag.MCP, $"tools/call TIMEOUT tool={toolName} callId={callId} state={stateName} after {sw.ElapsedMilliseconds}ms (limit={timeoutMs}ms)");
+                                WriteJsonRpcError(resp, idNode, -32001, "Timeout",
+                                    ToolCallLedger.DescribeTimeout(targetName, $"{timeoutMs}ms", callId, stateName), targetName,
+                                    callId: callId, callState: stateName);
+                                return;
+                            }
                         }
 
                         if (pending.Error != null && pending.ToolFailure == null)
@@ -786,9 +830,10 @@ namespace AjisaiFlow.UnityAgent.Editor.MCP
                     call = _pendingCalls.Dequeue();
                 }
 
-                if (call.Cancelled)
+                // Aborted while queued (timeout, server stop): it must not run. Marks the rest running.
+                if (!call.TryBeginExecution())
                 {
-                    AgentLogger.Debug(LogTag.MCP, $"pump skipping cancelled call tool={call.ToolName}");
+                    AgentLogger.Debug(LogTag.MCP, $"pump skipping cancelled call tool={call.ToolName} callId={call.CallId}");
                     processed++;
                     continue;
                 }
@@ -949,7 +994,12 @@ namespace AjisaiFlow.UnityAgent.Editor.MCP
             WriteJson(resp, 200, json);
         }
 
-        static void WriteJsonRpcError(HttpListenerResponse resp, JNode id, int code, string message, string data, string tool = null, string reason = null)
+        /// <summary>A ledger state in which the call has an outcome to deliver (not aborted, not in flight).</summary>
+        static bool IsCompleted(ToolCallLedger.CallState state)
+            => state == ToolCallLedger.CallState.Succeeded || state == ToolCallLedger.CallState.Failed;
+
+        static void WriteJsonRpcError(HttpListenerResponse resp, JNode id, int code, string message, string data, string tool = null, string reason = null,
+                                      string callId = null, string callState = null)
         {
             reason ??= message;
             message = ToolResultRequest.FormatError("MCP.error", message ?? "Error", ToolResultRequest.Options.Default);
@@ -957,7 +1007,8 @@ namespace AjisaiFlow.UnityAgent.Editor.MCP
             var errObj = JNode.Obj(
                 ("code", JNode.Num(code)),
                 ("message", JNode.Str(message ?? "Error")),
-                ("data", string.IsNullOrEmpty(tool) ? JNode.Str(data ?? "") : MCPToolFailure.Protocol(tool, code, reason, data))
+                ("data", string.IsNullOrEmpty(tool) ? JNode.Str(data ?? "")
+                    : MCPToolFailure.WithCall(MCPToolFailure.Protocol(tool, code, reason, data), callId, callState))
             );
             var root = JNode.Obj(
                 ("jsonrpc", JNode.Str("2.0")),

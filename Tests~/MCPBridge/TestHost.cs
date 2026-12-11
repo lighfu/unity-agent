@@ -178,8 +178,17 @@ namespace AjisaiFlow.UnityAgent.Editor.MCP
         public static void RefreshReaderGateOnMainThread() { UnityEditor.EditorApplication.AssertMainThread(); }
         public static Func<string> Match(string tool, JNode args) => null;
         public static Func<string> Match(string tool, JNode args, out string error) { error = null; return null; }
-        public static Func<(string Text, JNode Failure)> MatchResult(string tool, JNode args, out string error, out int errorCode, out ToolResultRequest.Options options)
+        public static Func<Outcome> MatchResult(string tool, JNode args, out string error, out int errorCode, out ToolResultRequest.Options options)
         { error = null; errorCode = -32602; options = ToolResultRequest.Options.Default; return null; }
+        internal readonly struct Outcome
+        {
+            internal readonly string Text;
+            internal readonly JNode Failure;
+            internal readonly byte[] ImageBytes;
+            internal readonly string ImageMimeType;
+            internal Outcome(string text, JNode failure, byte[] imageBytes = null, string imageMimeType = null)
+            { Text = text; Failure = failure; ImageBytes = imageBytes; ImageMimeType = imageMimeType; }
+        }
     }
     internal static class ToolResultRequest
     {
@@ -204,7 +213,9 @@ namespace AjisaiFlow.UnityAgent.Editor.MCP
         public int ErrorCode;
         public byte[] ImageBytes = null;
         public Action<PendingCall> OnComplete;
+        public ToolCallLedger.Record Record;
         public PendingCall(string tool, JNode args, int bytes) { ToolName = tool; Args = args; }
+        public void AttachRecord(ToolCallLedger.Record record) { Record = record; }
         public void MarkExecutionStart() { UnityEditor.EditorApplication.AssertMainThread(); }
         public void SetError(string error, string data, int code)
         {

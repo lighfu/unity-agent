@@ -19,6 +19,14 @@ namespace AjisaiFlow.UnityAgent.Editor.MCP
     /// 4. main thread キューに積み <see cref="Invoker"/> 経由で実行
     /// 5. 結果を <c>{"type":"result"|"error","id":...,...}</c> として bridge に書き戻す
     ///
+    /// 呼び出し台帳 (#37):
+    /// - キューに積む呼び出しは bridge の id をそのまま callId として <see cref="ToolCallLedger"/> に登録する。
+    ///   呼び出し側が時間切れ・早め返し・切断で待つのをやめても、結果は台帳に残り GetToolCallResult で読める。
+    /// - bridge は待つのをやめた時に <c>{"type":"detach","id":...,"reason":"timeout|detached|client_gone","abortIfQueued":bool}</c>
+    ///   を送る。reader スレッドが台帳に記録し (メインスレッド不要)、<c>{"type":"detach_ack","id":...,"state":...}</c> を返す。
+    ///   abortIfQueued のときだけ、まだ始まっていない呼び出しを cancelled_before_start にし、pump は実行しない。
+    ///   実行中の呼び出しは止めない (メインスレッドを持つツールは途中で外せない)。
+    ///
     /// スレッドモデル:
     /// - 受信ループはバックグラウンドスレッド
     /// - ツール実行は <see cref="EditorApplication.update"/> 経由で main thread
@@ -190,6 +198,7 @@ namespace AjisaiFlow.UnityAgent.Editor.MCP
                 while (_pending.Count > 0)
                 {
                     var c = _pending.Dequeue();
+                    ToolCallLedger.AbortBeforeStart(c.Record);
                     AgentLogger.Warning(LogTag.MCP, $"[BridgeClient] dropping pending call id={c.ID} tool={c.Tool} argsBytes={c.Args?.ToJson().Length ?? 0} on disconnect");
                     dropped++;
                 }
@@ -314,6 +323,13 @@ namespace AjisaiFlow.UnityAgent.Editor.MCP
                     }
 
                     string type = msg["type"].AsString ?? "";
+                    if (type == "detach")
+                    {
+                        // The bridge stopped waiting for a call (#37). Answered here on the reader
+                        // thread: the main thread may be held by that very call.
+                        HandleDetach(tcp, msg);
+                        continue;
+                    }
                     if (type != "call")
                     {
                         AgentLogger.Warning(LogTag.MCP, $"[BridgeClient] ignoring unknown message type: {type}");
@@ -351,7 +367,7 @@ namespace AjisaiFlow.UnityAgent.Editor.MCP
                         ThreadPool.QueueUserWorkItem(_ =>
                         {
                             if (!IsCurrentConnection(tcp)) return;
-                            (string Text, JNode Failure) outcome;
+                            ListenerThreadTools.Outcome outcome;
                             try { outcome = fastWork(); }
                             catch (Exception ex)
                             {
@@ -364,7 +380,7 @@ namespace AjisaiFlow.UnityAgent.Editor.MCP
                                     MCPToolFailure.Execution(targetName, reason, detail));
                                 return;
                             }
-                            SendResultFrame(tcp, fastId, fastTool, outcome.Text, outcome.Failure);
+                            SendResultFrame(tcp, fastId, fastTool, outcome.Text, outcome.Failure, outcome.ImageBytes, outcome.ImageMimeType);
                         });
                         continue;
                     }
@@ -386,10 +402,13 @@ namespace AjisaiFlow.UnityAgent.Editor.MCP
                         continue;
                     }
 
+                    // The bridge id is the callId (#37): a timeout or detach answer names it, and
+                    // GetToolCallResult reads this entry. A duplicate id replaces the older entry.
+                    call.Record = ToolCallLedger.Register(call.ID, MCPToolFailure.Target(call.Tool, call.Args), "bridge", call.ArgsJson.Length);
                     int qdepth;
                     lock (_queueLock)
                     {
-                        if (!IsCurrentConnection(tcp)) break;
+                        if (!IsCurrentConnection(tcp)) { ToolCallLedger.AbortBeforeStart(call.Record); break; }
                         _pending.Enqueue(call);
                         qdepth = _pending.Count;
                     }
@@ -448,7 +467,18 @@ namespace AjisaiFlow.UnityAgent.Editor.MCP
                     remaining = _pending.Count;
                 }
 
-                if (!IsCurrentConnection(call.Connection)) continue;
+                if (!IsCurrentConnection(call.Connection))
+                {
+                    // Its connection was replaced: nobody can receive the answer, so it never runs.
+                    ToolCallLedger.AbortBeforeStart(call.Record);
+                    continue;
+                }
+                // Aborted while queued (bridge timeout with abortIfQueued, #37): it must not run.
+                if (!ToolCallLedger.TryStart(call.Record))
+                {
+                    AgentLogger.Debug(LogTag.MCP, $"[BridgeClient] pump skipping call cancelled before start id={call.ID} tool={call.Tool}");
+                    continue;
+                }
                 AgentLogger.Debug(LogTag.MCP, $"[BridgeClient] pump dispatch id={call.ID} tool={call.Tool} remaining={remaining}");
 
                 // Forward to existing Invoker via a shim PendingCall.
@@ -457,6 +487,7 @@ namespace AjisaiFlow.UnityAgent.Editor.MCP
                 // argsJson は reader スレッドで組み立て済み。長さを渡して再シリアライズを省く。
                 var inner = new PendingCall(call.Tool, call.Args, call.ArgsJson?.Length ?? -1);
                 inner.BridgePendingId = call.ID;
+                inner.AttachRecord(call.Record);
                 inner.OnComplete = (resultCall) => SendResultBack(call.Connection, resultCall);
 
                 // RaiseCallStart so UnityAgentWindow can show it in chat (same as InProc path)
@@ -526,7 +557,8 @@ namespace AjisaiFlow.UnityAgent.Editor.MCP
         /// thread counterpart of <see cref="SendErrorFrame"/>: raises no events, touches no Unity
         /// API, so the listener-thread tools can answer while the main thread is held.
         /// </summary>
-        void SendResultFrame(TcpClient tcp, string id, string tool, string text, JNode failure)
+        void SendResultFrame(TcpClient tcp, string id, string tool, string text, JNode failure,
+                             byte[] imageBytes = null, string imageMimeType = null)
         {
             if (!IsCurrentConnection(tcp))
             {
@@ -542,6 +574,11 @@ namespace AjisaiFlow.UnityAgent.Editor.MCP
                     ("text", JNode.Str(text ?? ""))
                 );
                 if (failure != null) msg.AsObject.Add("failure", failure);
+                if (imageBytes != null && imageBytes.Length > 0)
+                {
+                    msg.AsObject.Add("imageBase64", JNode.Str(Convert.ToBase64String(imageBytes)));
+                    msg.AsObject.Add("imageMimeType", JNode.Str(imageMimeType ?? "image/png"));
+                }
                 string wire = msg.ToJson();
                 lock (_writeLock)
                 {
@@ -553,6 +590,36 @@ namespace AjisaiFlow.UnityAgent.Editor.MCP
             catch (Exception ex)
             {
                 AgentLogger.Warning(LogTag.MCP, $"[BridgeClient] failed to send result frame id={id} tool={tool}: {ex.Message}");
+            }
+        }
+
+        /// <summary>
+        /// Records that the bridge stopped waiting for a call and acknowledges with the call's state
+        /// (#37). Reader thread only: touches the ledger and the socket, no Unity API, no events.
+        /// An id the ledger does not know (fast-path call, stall rejection, older entry) acks "unknown".
+        /// </summary>
+        void HandleDetach(TcpClient tcp, JNode msg)
+        {
+            string id = msg["id"].AsString ?? "";
+            string reason = msg["reason"].AsString ?? "";
+            var stop = reason == "timeout" ? ToolCallLedger.StopReason.Timeout
+                : reason == "client_gone" ? ToolCallLedger.StopReason.ClientGone
+                : ToolCallLedger.StopReason.Detached;
+            string state = ToolCallLedger.StopWaiting(id, stop, msg["abortIfQueued"].AsBool);
+            AgentLogger.Debug(LogTag.MCP, $"[BridgeClient] detach id={id} reason={reason} abortIfQueued={msg["abortIfQueued"].AsBool} state={state}");
+            if (!IsCurrentConnection(tcp)) return;
+            try
+            {
+                string wire = JNode.Obj(("type", JNode.Str("detach_ack")), ("id", JNode.Str(id)), ("state", JNode.Str(state))).ToJson();
+                lock (_writeLock)
+                {
+                    if (!IsCurrentConnection(tcp) || _writer == null) return;
+                    _writer.WriteLine(wire);
+                }
+            }
+            catch (Exception ex)
+            {
+                AgentLogger.Warning(LogTag.MCP, $"[BridgeClient] failed to send detach_ack id={id}: {ex.Message}");
             }
         }
 
@@ -629,6 +696,9 @@ namespace AjisaiFlow.UnityAgent.Editor.MCP
         public string Tool;
         public JNode Args;
         public TcpClient Connection;
+
+        /// <summary>This call's ledger entry (#37); its callId is <see cref="ID"/>.</summary>
+        public ToolCallLedger.Record Record;
 
         /// <summary>
         /// 受信フレームの args をシリアライズし直した文字列。ログ・RaiseCallStart・統計の

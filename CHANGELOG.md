@@ -6,6 +6,29 @@
 
 ## [Unreleased]
 
+### Added
+
+- `ApplyScriptChanges` を追加。スクリプトを編集したあとの取り込み、コンパイル、ドメインリロードを 1 回の呼び出しで追い、新しいコードが読み込まれたかを `LOADED` / `COMPILE_FAILED` / `NOT_IMPORTED` / `STALE_LOADED` の判定で返す。読み込み済みのアセンブリとディスク上の DLL の MVID を比べる。リロードで呼び出しが切れたときは、`resumeId`（直前の実行なら `'last'`）で呼び直すと最後の判定を受け取れる (#40)
+- `GetToolCallResult` を追加。MCP の呼び出しごとに ID（`callId`）を振り、時間切れになった呼び出しが Unity 側で続いているか、終わったかを後から確かめて結果を取れる。`callId` を省くと直近の呼び出しを新しい順に並べる。`ExecuteUnityTool` に `detachAfterSeconds` を足し、指定した秒数で終わっていなければ、処理を続けたまま `callId` を返せるようにした。時間切れのエラーにも `callId` と状態を入れた。時間切れの呼び出しは自動では再送しない (#37)
+- `PumpEditorUpdates` を追加。背面の Unity に、フォーカスを奪わずに Editor の更新を促し、更新の回数、`Time.frameCount`、コンパイル中かどうかなどを促す前と後で比べて返す。更新が進まなかったときは、前面化が必要だとそのまま書く。`BringUnityToForeground` の説明から、先にこのツールを試すよう案内する (#39)
+- `GetEditorState` に `windowState`（`foreground` / `background` / `minimized` / `unknown`）を足した。Unity が背面で、メインスレッドが止まっているときは、背面が原因かもしれないと `verdict` で案内する (#38)
+- `CheckParameterBudget` に `source` を足した。`asset`（既定）は Expression Parameters アセットだけを、`ndmf` は Modular Avatar や VRCFury がビルド時に足すパラメーターも含めて、`baked` はアバターの複製を NDMF でベイクした結果を数える。`baked` は公開するツールのリスク上限が `Dangerous` のときだけ使える (#41)
+- 対象を指す引数は、ツールごとに名前が違っていても別名で受け付ける（`goName` / `gameObjectName` / `name`、`avatarRootName` / `avatarName`、`titleContains` / `windowTitleContains` など）。読み替えたときは結果の先頭に `Info: 'goName' was read as 'gameObjectName'.` を付ける。読み替え先が 1 つに決まらないときは読み替えない。`DescribeUnityTool` に受け付ける別名を載せる。チャットの XML 形式の呼び出しにも同じ表を使う (#36)
+- `AddAnimatorLayer` に `weight` を足し、追加するレイヤーの重みを同時に指定できるようにした。結果に、追加したレイヤーの番号と実際の重みを書く (#42)
+
+### Changed
+
+- `RunEditorScript` と `RunEditorScriptAsync` を、Editor に同梱の Roslyn で C# 9.0 としてコンパイルする。ローカル関数、`default` リテラル、8 要素以上のタプルが使える。Roslyn を使えない環境では、これまでの Mono のコンパイラ（C# 7.0 相当）に戻し、エラー文にその理由を書く (#44)
+- 未知の引数は、ツールの Risk に関係なく実行前に拒否する（`-32602`）。読み取り系のツール、`ExecuteUnityTool` の外側のキー、`SearchUnityTool` / `DescribeUnityTool`、Unity のメインスレッドを通さずに答えるツールも同じ扱いにした。これまで読み取り系は警告を付けて既定値で実行していた (#35)
+- `UploadVRChatAvatar` と `UploadVRChatWorld` は、アップロードを開始して jobId をすぐに返すようにした。結果は `GetVRChatAvatarUploadResult` / `GetVRChatWorldUploadResult` で取る。アップロード中にもう一度呼んだときは、新しく始めずに実行中の jobId を返す (#33)
+- 待機するツールが 1 回の呼び出しで待つ時間を、50 秒までに揃えた（`WaitForCompilation`、`GetJobResult`、`FindReferencesTo`、`CheckVRChatAuthentication` など）。指定より短く切ったときは、その旨と、呼び直せば続きを待てることを結果に書く。`WaitForCompilation` と `FindReferencesTo` の `timeoutSeconds` の既定は 45 秒にした (#33)
+- `CheckParameterBudget`、`ValidateAvatar`、`OptimizeParameterBudget` は、VRChat SDK の Bit Width を反映して bit を数える (#41)
+- リスク上限で呼び出しを拒否するときのエラー文に、そのツールの Risk と、その Risk がどこから決まったか（名前の接頭辞か属性か）、設定 `MCPServerExposeRisk` の場所を書く。上限を上げるかどうかは利用者が決めることも書いた (#43)
+
+### Fixed
+
+- MCP クライアントが 60 秒で呼び出しを打ち切るため、待機系のツールが 60 秒を超えて待つと結果が届かなかった問題。`UploadVRChatAvatar` では、打ち切られたあとに呼び直すと、同じアバターを 2 回アップロードするおそれがあった (#33)
+
 ## [0.18.0-alpha.2] - 2026-11-29
 
 ### Fixed

@@ -36,8 +36,10 @@ internal static class Program
             Run("reconnects after real bridge EOF without natural updates", () => Reconnect(peer), ref failed);
             Run("old readers cannot disconnect rapid replacement connections", () => RapidReconnect(peer), ref failed);
             Run("old tool completions cannot answer calls on a replacement connection", () => StaleCompletion(peer), ref failed);
+            Run("a detach is acked on the reader thread and a queued call it aborts never runs", () => DetachQueued(peer), ref failed);
             Run("disabling stops the background wakeup timer", Disable, ref failed);
             Run("assembly reload disconnects and stops the wakeup timer", () => Reload(peer), ref failed);
+            Run("explicit tick signal works while the wakeup timer is stopped", ExplicitTickWhileStopped, ref failed);
         }
         finally
         {
@@ -143,6 +145,31 @@ internal static class Program
             "retired call completion reached replacement bridge");
     }
 
+    static void DetachQueued(BridgePeer peer)
+    {
+        // #37: the bridge stops waiting for a call that is still in Unity's main-thread queue.
+        // The ack must not need a main-thread tick (the main thread may be the reason for the
+        // timeout), and the aborted call must never be invoked.
+        var connection = peer.Current;
+        int updates = EditorApplication.UpdateCount;
+        connection.SendCall("detach-queued", "never");
+        Assert(SpinWait.SpinUntil(() => ToolCallLedger.IsPending("detach-queued"), 2000), "queued call was not registered in the ledger");
+        connection.SendDetach("detach-queued", "timeout", true);
+        connection.SendDetach("detach-missing", "timeout", true);
+        Assert(SpinWait.SpinUntil(() => connection.Acks.Count >= 2, 2000), "detach was not acked without a main-thread tick");
+        Assert(EditorApplication.UpdateCount == updates, "the ack waited for an editor update");
+        Assert(connection.Acks.TryDequeue(out var ack) && ack["id"].AsString == "detach-queued" && ack["state"].AsString == "cancelled_before_start",
+            "queued call was not cancelled before start: " + ack?.ToJson());
+        Assert(connection.Acks.TryDequeue(out ack) && ack["id"].AsString == "detach-missing" && ack["state"].AsString == "unknown",
+            "an unknown id was not acked as unknown: " + ack?.ToJson());
+
+        connection.SendCall("after-detach", "ran");
+        WaitFor(() => !connection.Results.IsEmpty, "call after the detach");
+        Assert(connection.Results.TryDequeue(out var result) && result["id"].AsString == "after-detach", "aborted call produced a result");
+        Assert(!Invoker.Executed.Contains("detach-queued"), "a call aborted while queued was invoked");
+        Assert(ToolCallLedger.Lookup("after-detach", 0).Text.Contains("transport: bridge"), "bridge call missing from the ledger");
+    }
+
     static void RapidReconnect(BridgePeer peer)
     {
         var retired = (Thread)typeof(AgentMCPBridgeClient).GetField("_readerThread",
@@ -187,6 +214,26 @@ internal static class Program
         AssemblyReloadEvents.Reload();
         Assert(!AgentMCPBridgeClient.Shared.IsConnected, "reload kept Unity TCP connection alive");
         WaitForTimerStop();
+    }
+
+    static void ExplicitTickWhileStopped()
+    {
+        // #39: PumpEditorUpdates signals ticks on its own timer, also when the 200 ms wakeup is
+        // stopped (MCP disabled, in-editor chat). Runs after Reload, so the wakeup timer is off.
+        WaitForTimerStop();
+        int workerSignals = EditorApplication.WorkerSignalCount;
+        int updates = EditorApplication.UpdateCount;
+        string error = "not called";
+        bool ok = System.Threading.Tasks.Task.Run(() => MCPMainThreadWakeup.TrySignalTick(out error)).Result;
+        Assert(ok, "TrySignalTick failed on a worker thread: " + error);
+        Assert(error == null, "a successful TrySignalTick reported an error: " + error);
+        Assert(EditorApplication.WorkerSignalCount == workerSignals + 1, "TrySignalTick did not signal from the worker thread");
+        Assert(EditorApplication.UpdateCount == updates, "TrySignalTick ran an update itself instead of requesting one");
+        Assert(EditorApplication.RunRequestedUpdate(1000), "the explicit signal did not request an editor update");
+        // The wakeup timer stays off: an explicit signal must not restart it.
+        int signals = EditorApplication.SignalCount;
+        Thread.Sleep(500);
+        Assert(EditorApplication.SignalCount == signals, "TrySignalTick restarted the background wakeup timer");
     }
 
     static void WaitForTimerStop()
@@ -282,6 +329,7 @@ internal sealed class BridgeConnection : IDisposable
     JNode _status;
     public JNode Status => Volatile.Read(ref _status);
     public readonly ConcurrentQueue<JNode> Results = new ConcurrentQueue<JNode>();
+    public readonly ConcurrentQueue<JNode> Acks = new ConcurrentQueue<JNode>();
 
     public BridgeConnection(TcpClient socket)
     {
@@ -302,6 +350,8 @@ internal sealed class BridgeConnection : IDisposable
     public void SendCall(string id, string value) => _writer.WriteLine(JNode.Obj(
         ("type", JNode.Str("call")), ("id", JNode.Str(id)), ("tool", JNode.Str("ReadOnlyTestTool")),
         ("args", JNode.Obj(("value", JNode.Str(value))))).ToJson());
+    public void SendDetach(string id, string reason, bool abortIfQueued) => _writer.WriteLine(JNode.Obj(
+        ("type", JNode.Str("detach")), ("id", JNode.Str(id)), ("reason", JNode.Str(reason)), ("abortIfQueued", JNode.Bool(abortIfQueued))).ToJson());
     public void ReadResults()
     {
         string line;
@@ -311,6 +361,7 @@ internal sealed class BridgeConnection : IDisposable
             string type = result["type"].AsString;
             if (type == "result" || type == "error") Results.Enqueue(result);
             else if (type == "unity_status") Volatile.Write(ref _status, result);
+            else if (type == "detach_ack") Acks.Enqueue(result);
         }
     }
     public void Dispose() => _socket.Dispose();

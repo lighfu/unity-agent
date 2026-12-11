@@ -1,10 +1,15 @@
 package main
 
 import (
+	"bytes"
 	"encoding/json"
+	"fmt"
 	"net"
 	"net/http"
+	"sort"
+	"strings"
 	"time"
+	"unicode/utf8"
 )
 
 const (
@@ -93,4 +98,46 @@ func (b *Bridge) writeUnityConnectionStatus(w http.ResponseWriter, id json.RawMe
 		return
 	}
 	writeToolCallResult(w, id, callResult{OK: true, Text: string(status)}, unityConnectionStatusTool)
+}
+
+// noArgumentsError rejects arguments passed to a Bridge-local tool that takes none, with the
+// same message shape Unity uses for unknown arguments (#35). Empty or null arguments are fine.
+// Keys are sorted, cut at 96 runes, and at most five are listed so the message stays bounded.
+func noArgumentsError(tool string, raw json.RawMessage) string {
+	raw = bytes.TrimSpace(raw)
+	if len(raw) == 0 || bytes.Equal(raw, []byte("null")) {
+		return ""
+	}
+	var fields map[string]json.RawMessage
+	if raw[0] != '{' || json.Unmarshal(raw, &fields) != nil {
+		return tool + " arguments must be an object."
+	}
+	if len(fields) == 0 {
+		return ""
+	}
+	keys := make([]string, 0, len(fields))
+	for key := range fields {
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+	const maxListed, maxKeyRunes = 5, 96
+	quoted := make([]string, 0, maxListed)
+	for i, key := range keys {
+		if i == maxListed {
+			break
+		}
+		if utf8.RuneCountInString(key) > maxKeyRunes {
+			key = string([]rune(key)[:maxKeyRunes]) + "…"
+		}
+		quoted = append(quoted, "'"+key+"'")
+	}
+	list := strings.Join(quoted, ", ")
+	if len(keys) > maxListed {
+		list += fmt.Sprintf(", and %d more", len(keys)-maxListed)
+	}
+	noun := "an unknown argument"
+	if len(keys) > 1 {
+		noun = "unknown arguments"
+	}
+	return fmt.Sprintf("%s received %s %s. This tool takes no arguments.", tool, noun, list)
 }

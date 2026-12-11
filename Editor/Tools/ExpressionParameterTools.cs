@@ -312,6 +312,7 @@ namespace AjisaiFlow.UnityAgent.Editor.Tools
 
             int totalBits = 0;
             int syncedBools = 0, syncedInts = 0, syncedFloats = 0;
+            int intBits = 0, floatBits = 0;
             var suggestions = new List<string>();
 
             for (int i = 0; i < parameters.arraySize; i++)
@@ -328,27 +329,28 @@ namespace AjisaiFlow.UnityAgent.Editor.Tools
                 bool isSynced = synced?.boolValue ?? false;
                 if (!isSynced) continue;
 
-                int cost = vt == 2 ? 1 : 8;
+                // Bool=1, Int/Float=SDK Bit Width (8 without it) — same count as CheckParameterBudget.
+                int cost = ParameterBudgetReader.BitCost(param);
                 totalBits += cost;
 
                 switch (vt)
                 {
-                    case 0: syncedInts++; break;
-                    case 1: syncedFloats++; break;
+                    case 0: syncedInts++; intBits += cost; break;
+                    case 1: syncedFloats++; floatBits += cost; break;
                     case 2: syncedBools++; break;
                 }
 
                 // Suggest: Int used as toggle (0/1) -> could be Bool
-                if (vt == 0 && (defVal == 0f || defVal == 1f))
-                    suggestions.Add($"  '{name}' is Int but default is {defVal:F0}. If used as toggle, switch to Bool to save 7 bits.");
+                if (vt == 0 && cost > 1 && (defVal == 0f || defVal == 1f))
+                    suggestions.Add($"  '{name}' is Int ({cost}bit) but default is {defVal:F0}. If used as toggle, switch to Bool to save {cost - 1} bits.");
 
                 // Suggest: Float with 0 default, might be just on/off
-                if (vt == 1 && defVal == 0f)
-                    suggestions.Add($"  '{name}' is synced Float (8bit). If it's a toggle, switch to Bool (1bit) to save 7 bits.");
+                if (vt == 1 && cost > 1 && defVal == 0f)
+                    suggestions.Add($"  '{name}' is synced Float ({cost}bit). If it's a toggle, switch to Bool (1bit) to save {cost - 1} bits.");
             }
 
             sb.AppendLine($"  Current usage: {totalBits}/256 bits ({totalBits / 256f * 100f:F1}%)");
-            sb.AppendLine($"  Synced: {syncedBools} Bool ({syncedBools}bit), {syncedInts} Int ({syncedInts * 8}bit), {syncedFloats} Float ({syncedFloats * 8}bit)");
+            sb.AppendLine($"  Synced: {syncedBools} Bool ({syncedBools}bit), {syncedInts} Int ({intBits}bit), {syncedFloats} Float ({floatBits}bit)");
 
             if (suggestions.Count > 0)
             {

@@ -36,10 +36,10 @@ namespace AjisaiFlow.UnityAgent.Editor.MCP
             // ── Meta-tools (SearchUnityTool / DescribeUnityTool / ExecuteUnityTool) ──
             if (TryInvokeMetaTool(call)) return;
 
-            JNode executeEnvelope = null;
+            // ExecuteUnityTool の外側のキーは ConfigureResultPaging (ToolResultRequest.TryGetOptions) が
+            // 対象の Risk に依らず検査済み。ここまで来た envelope は name / arguments / result* だけ。
             if (call.ToolName == "ExecuteUnityTool")
             {
-                executeEnvelope = call.Arguments;
                 string targetName = call.Arguments["name"].AsString ?? "";
                 if (string.IsNullOrEmpty(targetName))
                 {
@@ -104,29 +104,23 @@ namespace AjisaiFlow.UnityAgent.Editor.MCP
             var exposeRisk = AgentSettings.MCPServerExposeRisk;
             if ((int)info.resolvedRisk > (int)exposeRisk)
             {
-                AgentLogger.Warning(LogTag.MCP, $"Tool '{method.Name}' rejected: risk {info.resolvedRisk} > expose limit {exposeRisk}.");
-                call.SetError(
-                    $"Tool '{method.Name}' risk level ({info.resolvedRisk}) exceeds MCP expose limit ({exposeRisk}).",
-                    null, -32000);
+                AgentLogger.Warning(LogTag.MCP,
+                    $"Tool '{method.Name}' rejected: risk {info.resolvedRisk} ({MCPRiskLimit.Reason(info)}) > expose limit {exposeRisk}.");
+                call.SetError(MCPRiskLimit.Rejection(method.Name, info, exposeRisk), null, -32000);
                 return;
             }
 
-            // 引数バインド
+            // 引数バインド。知らない引数は Risk に依らず実行前に拒否する (#35)。
+            // 読み取り系でも、対象を選ぶ引数が捨てられると別のものの結果が返り、
+            // 呼び出し側はそれを前提に次の変更を組み立ててしまう。
+            // 対象を指す引数の別名 (goName → gameObjectName 等, #36) は未知の判定より先に読み替え、
+            // 読み替えた旨は結果 (エラーでも) の先頭に Info 行で返す。
             object[] typedArgs;
-            string argWarning;
-            bool strict = info.resolvedRisk != ToolRisk.Safe;
-            if (strict && executeEnvelope != null && ToolResultRequest.ValidateExecuteEnvelope(executeEnvelope) is string invalidEnvelope)
+            string bindError = BindArguments(method, call.Arguments, out typedArgs, out string aliasNotice);
+            if (aliasNotice != null)
             {
-                call.SetError(invalidEnvelope, null, -32602);
-                return;
-            }
-            string bindError = BindArguments(method, strict, call.Arguments, out typedArgs, out argWarning);
-            if (argWarning != null)
-            {
-                // PendingCall が結果 / エラーの先頭に差し込む。ここで直接前置しないのは、
-                // 結果を確定させる箇所が同期・非同期・ユーザー選択待ちの 3 経路あるため。
-                call.ArgumentWarning = argWarning;
-                AgentLogger.Warning(LogTag.MCP, $"tool={method.Name}: {argWarning}");
+                call.ArgumentNotice = aliasNotice;
+                AgentLogger.Debug(LogTag.MCP, $"alias tool={method.Name}: {aliasNotice.Replace("\n", " ")}");
             }
             if (bindError != null)
             {
@@ -225,7 +219,9 @@ namespace AjisaiFlow.UnityAgent.Editor.MCP
             var waitSw = Stopwatch.StartNew();
             while (UserChoiceState.SelectedIndex < 0)
             {
-                if (call.Cancelled)
+                // A caller that timed out or went away no longer gets the answer, so stop asking the
+                // user (as before #37). A detached caller polls GetToolCallResult and keeps waiting.
+                if (call.Cancelled || call.CallerTimedOut)
                 {
                     waitSw.Stop();
                     AgentLogger.Info(LogTag.MCP, $"invoke USER_CHOICE CANCELLED tool={call.ToolName} waited={waitSw.ElapsedMilliseconds}ms");
@@ -286,25 +282,36 @@ namespace AjisaiFlow.UnityAgent.Editor.MCP
 
         // ─── Argument binding ───
 
-        /// <summary>Bind arguments before any tool code can run. Read-only tools retain legacy warnings.</summary>
-        static string BindArguments(MethodInfo method, bool strict, JNode args, out object[] typedArgs, out string warning)
+        /// <summary>
+        /// Bind arguments before any tool code can run. Unknown keys, non-object arguments and two
+        /// spellings of one parameter are rejected for every tool regardless of its Risk (#35).
+        /// Case variants and <see cref="TargetArgumentAliases.LegacyAlias(MethodInfo, string)"/> names
+        /// stay accepted. Before the unknown check, an unambiguous target alias (goName for
+        /// gameObjectName, windowTitle for titleContains, ...) is read as the tool's target parameter
+        /// (#36); <paramref name="aliasNotice"/> then carries the "Info: ..." lines, also on error.
+        /// </summary>
+        static string BindArguments(MethodInfo method, JNode args, out object[] typedArgs, out string aliasNotice)
         {
             var parameters = method.GetParameters();
             typedArgs = new object[parameters.Length];
-            warning = null;
-            if (strict && args != null && !args.IsNull && args.Type != JNode.JType.Object)
+            aliasNotice = null;
+            if (args != null && !args.IsNull && args.Type != JNode.JType.Object)
                 return $"Arguments for {method.Name} must be an object.";
-            string unknown = DescribeUnknownArguments(method, parameters, args);
-            if (unknown != null)
-            {
-                if (strict) return $"{method.Name} received {unknown}";
-                warning = $"Warning: {method.Name} ignored {unknown}";
-            }
+            var rebound = args != null && args.Type == JNode.JType.Object
+                ? TargetArgumentAliases.Rebind(method, parameters, args.Keys, out aliasNotice)
+                : new Dictionary<string, string>(StringComparer.Ordinal);
+            string unknown = DescribeUnknownArguments(method, parameters, args, rebound);
+            if (unknown != null) return unknown;
 
             for (int i = 0; i < parameters.Length; i++)
             {
                 var p = parameters[i];
-                string key = ResolveArgKey(args, p.Name, ArgumentAlias(method, p.Name), strict, out string conflict);
+                // A rebound key matches no parameter, so it cannot conflict with ResolveArgKey's match:
+                // rebinding happens only when nothing was supplied for the target itself.
+                string conflict = null;
+                string key = rebound.TryGetValue(p.Name, out string reboundKey)
+                    ? reboundKey
+                    : ResolveArgKey(args, p.Name, TargetArgumentAliases.LegacyAlias(method, p.Name), out conflict);
                 if (conflict != null) return conflict;
                 JNode raw = key != null ? args[key] : JNode.NullNode;
 
@@ -341,11 +348,10 @@ namespace AjisaiFlow.UnityAgent.Editor.MCP
             return null;
         }
 
-        static string ResolveArgKey(JNode args, string paramName, string alias, bool strict, out string conflict)
+        static string ResolveArgKey(JNode args, string paramName, string alias, out string conflict)
         {
             conflict = null;
             if (args == null || paramName == null) return null;
-            if (!strict && args.Has(paramName)) return paramName;
 
             string found = null;
             foreach (var key in args.Keys)
@@ -353,7 +359,7 @@ namespace AjisaiFlow.UnityAgent.Editor.MCP
                 if (!MatchesArgument(key, paramName, alias)) continue;
                 if (found != null)
                 {
-                    if (strict) conflict = $"Arguments '{found}' and '{key}' refer to the same parameter. Pass '{paramName}' once.";
+                    conflict = $"Arguments '{ToolResultRequest.PreviewKey(found)}' and '{ToolResultRequest.PreviewKey(key)}' refer to the same parameter. Pass '{paramName}' once.";
                     return null;
                 }
                 found = key;
@@ -365,27 +371,24 @@ namespace AjisaiFlow.UnityAgent.Editor.MCP
             string.Equals(key, parameter, StringComparison.OrdinalIgnoreCase) ||
             string.Equals(key, alias, StringComparison.OrdinalIgnoreCase);
 
-        static string ArgumentAlias(MethodInfo method, string parameter) => (method.DeclaringType?.Name, method.Name, parameter) switch
-        {
-            ("SceneTools", "SetTransform" or "SetTransformWorld" or "GetTransform" or "DeleteGameObject" or "DuplicateGameObject" or "SetSiblingIndex" or "MoveUp" or "MoveDown", "name") => "gameObjectName",
-            ("SceneTools", "SetParent", "childName") => "gameObjectName",
-            ("SceneTools", "RenameGameObject", "currentName") => "gameObjectName",
-            ("InspectorTools" or "ComponentTools" or "PrefabTools", _, "gameObjectName") => "name",
-            ("InspectorTools", "SetActive", "active") => "isActive",
-            _ => null,
-        };
-
-        static string DescribeUnknownArguments(MethodInfo method, ParameterInfo[] parameters, JNode args)
+        /// <summary>
+        /// Rejects keys that match no parameter (by name or legacy alias) and were not rebound by
+        /// <see cref="TargetArgumentAliases.Rebind(MethodInfo, ParameterInfo[], IEnumerable{string}, out string)"/>.
+        /// A target-family key that could not be rebound (two aliases at once, or the target was also
+        /// given) is hinted at the tool's single target of that family.
+        /// </summary>
+        static string DescribeUnknownArguments(MethodInfo method, ParameterInfo[] parameters, JNode args, Dictionary<string, string> rebound)
         {
             if (args == null || args.Type != JNode.JType.Object) return null;
 
             var unknown = new List<string>();
             foreach (var key in args.Keys)
             {
+                if (rebound != null && rebound.ContainsValue(key)) continue;
                 bool known = false;
                 for (int i = 0; i < parameters.Length; i++)
                 {
-                    if (MatchesArgument(key, parameters[i].Name, ArgumentAlias(method, parameters[i].Name)))
+                    if (MatchesArgument(key, parameters[i].Name, TargetArgumentAliases.LegacyAlias(method, parameters[i].Name)))
                     {
                         known = true;
                         break;
@@ -394,40 +397,170 @@ namespace AjisaiFlow.UnityAgent.Editor.MCP
                 if (!known) unknown.Add(key);
             }
             if (unknown.Count == 0) return null;
+            return DescribeUnknownArguments(method.Name, unknown, parameters.Select(p => p.Name).ToArray(),
+                key => TargetArgumentAliases.SoleTarget(method, parameters, key));
+        }
 
+        // ─── Unknown-argument messages (shared by every MCP path, #35) ───
+        // Invoker (all Risk levels), meta tools, the ExecuteUnityTool envelope and the listener-thread
+        // tools all build their rejection here so a caller sees one shape: the unknown key, a
+        // did-you-mean, and the accepted list. Pure string work: safe on listener threads.
+
+        /// <summary>How many unknown keys a rejection lists before summarising the rest.</summary>
+        const int MaxListedUnknownArguments = 5;
+
+        /// <summary>
+        /// "{tool} received an unknown argument 'k' (did you mean 's'?). Accepted: a, b."
+        /// Keys are shortened with <see cref="ToolResultRequest.PreviewKey"/> and at most
+        /// <see cref="MaxListedUnknownArguments"/> are listed, so a hostile key set cannot grow the message.
+        /// </summary>
+        /// <param name="suggest">
+        /// Optional hint tried before <see cref="SuggestArgument"/> (the Invoker passes the tool's single
+        /// target parameter of the key's alias family, #36). Null or a null result falls back.
+        /// </param>
+        internal static string DescribeUnknownArguments(string toolName, IReadOnlyList<string> unknownKeys, IReadOnlyList<string> accepted,
+            Func<string, string> suggest = null)
+        {
+            accepted ??= Array.Empty<string>();
+            int count = unknownKeys?.Count ?? 0;
             var sb = new System.Text.StringBuilder();
-            sb.Append(unknown.Count == 1 ? "an unknown argument " : "unknown arguments ");
-            for (int i = 0; i < unknown.Count; i++)
+            sb.Append(toolName).Append(count == 1 ? " received an unknown argument " : " received unknown arguments ");
+            int listed = Math.Min(count, MaxListedUnknownArguments);
+            for (int i = 0; i < listed; i++)
             {
                 if (i > 0) sb.Append(", ");
-                sb.Append('\'').Append(unknown[i]).Append('\'');
-                string hint = SuggestParameter(parameters, unknown[i]);
+                sb.Append('\'').Append(ToolResultRequest.PreviewKey(unknownKeys[i])).Append('\'');
+                string hint = suggest?.Invoke(unknownKeys[i]) ?? SuggestArgument(accepted, unknownKeys[i]);
                 if (hint != null) sb.Append(" (did you mean '").Append(hint).Append("'?)");
             }
+            if (count > listed) sb.Append(", and ").Append(count - listed).Append(" more");
             sb.Append('.');
 
-            sb.Append(parameters.Length == 0
+            sb.Append(accepted.Count == 0
                 ? " This tool takes no arguments."
-                : " Accepted: " + string.Join(", ", parameters.Select(p => p.Name)) + ".");
-
+                : " Accepted: " + string.Join(", ", accepted) + ".");
             return sb.ToString();
         }
 
         /// <summary>
-        /// 未知の引数名に近いパラメータ名を 1 つ返す (無ければ null)。大文字小文字違いは
-        /// <see cref="ResolveArgKey"/> が吸収済みなので、ここでは部分一致だけを見る。
+        /// Rejects keys outside <paramref name="accepted"/> (null when every key is accepted, or when
+        /// <paramref name="args"/> is absent / JSON null). <paramref name="ignoreCase"/> must match how
+        /// the path actually reads its keys, so a key is accepted only if it would be read.
         /// </summary>
-        static string SuggestParameter(ParameterInfo[] parameters, string unknownKey)
+        internal static string CheckKnownArguments(string toolName, JNode args, IReadOnlyList<string> accepted, bool ignoreCase, string suffix = null)
         {
-            if (string.IsNullOrEmpty(unknownKey)) return null;
-            foreach (var p in parameters)
+            if (args == null || args.IsNull) return null;
+            if (args.Type != JNode.JType.Object) return $"{toolName} arguments must be an object.";
+            var comparison = ignoreCase ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+            List<string> unknown = null;
+            foreach (string key in args.Keys)
             {
-                if (p.Name == null) continue;
-                if (p.Name.IndexOf(unknownKey, StringComparison.OrdinalIgnoreCase) >= 0
-                    || unknownKey.IndexOf(p.Name, StringComparison.OrdinalIgnoreCase) >= 0)
-                    return p.Name;
+                bool known = false;
+                for (int i = 0; i < accepted.Count; i++)
+                {
+                    if (string.Equals(key, accepted[i], comparison)) { known = true; break; }
+                }
+                if (!known) (unknown ??= new List<string>()).Add(key);
             }
-            return null;
+            return unknown == null ? null : DescribeUnknownArguments(toolName, unknown, accepted) + suffix;
+        }
+
+        /// <summary>
+        /// The accepted name closest to an unknown key, or null. First a case-insensitive substring
+        /// match either way (covers case variants and truncations such as 'offs'); then a small
+        /// edit distance (typos such as 'limt'); then the most shared camelCase words of 3+ chars
+        /// ('windowTitle' → 'titleContains', 'gameObjectName' → 'goName'). Ties keep the first.
+        /// </summary>
+        internal static string SuggestArgument(IReadOnlyList<string> accepted, string key)
+        {
+            if (string.IsNullOrEmpty(key) || accepted == null || accepted.Count == 0) return null;
+            foreach (string name in accepted)
+            {
+                if (string.IsNullOrEmpty(name)) continue;
+                if (name.IndexOf(key, StringComparison.OrdinalIgnoreCase) >= 0
+                    || key.IndexOf(name, StringComparison.OrdinalIgnoreCase) >= 0)
+                    return name;
+            }
+
+            // Only short keys are worth a typo check; also keeps the cost bounded for absurd keys.
+            if (key.Length <= 64)
+            {
+                string closest = null;
+                int best = int.MaxValue;
+                foreach (string name in accepted)
+                {
+                    if (string.IsNullOrEmpty(name)) continue;
+                    int allowed = Math.Min(2, Math.Max(1, Math.Min(key.Length, name.Length) / 3));
+                    int distance = EditDistance(key, name, allowed);
+                    if (distance <= allowed && distance < best) { best = distance; closest = name; }
+                }
+                if (closest != null) return closest;
+            }
+
+            var keyWords = CamelWords(key);
+            if (keyWords.Count == 0) return null;
+            string overlap = null;
+            int most = 0;
+            foreach (string name in accepted)
+            {
+                if (string.IsNullOrEmpty(name)) continue;
+                int shared = 0;
+                foreach (string word in CamelWords(name))
+                    if (keyWords.Contains(word)) shared++;
+                if (shared > most) { most = shared; overlap = name; }
+            }
+            return overlap;
+        }
+
+        /// <summary>Case-insensitive Levenshtein distance; returns limit + 1 once it is clearly exceeded.</summary>
+        static int EditDistance(string a, string b, int limit)
+        {
+            if (Math.Abs(a.Length - b.Length) > limit) return limit + 1;
+            var previous = new int[b.Length + 1];
+            var current = new int[b.Length + 1];
+            for (int j = 0; j <= b.Length; j++) previous[j] = j;
+            for (int i = 1; i <= a.Length; i++)
+            {
+                current[0] = i;
+                int rowMin = current[0];
+                char ca = char.ToLowerInvariant(a[i - 1]);
+                for (int j = 1; j <= b.Length; j++)
+                {
+                    int cost = ca == char.ToLowerInvariant(b[j - 1]) ? 0 : 1;
+                    current[j] = Math.Min(Math.Min(previous[j] + 1, current[j - 1] + 1), previous[j - 1] + cost);
+                    if (current[j] < rowMin) rowMin = current[j];
+                }
+                if (rowMin > limit) return limit + 1;
+                var swap = previous; previous = current; current = swap;
+            }
+            return previous[b.Length];
+        }
+
+        /// <summary>Lower-cased camelCase / snake_case words of 3 or more chars ("gameObjectName" → game, object, name).</summary>
+        static HashSet<string> CamelWords(string s)
+        {
+            var words = new HashSet<string>(StringComparer.Ordinal);
+            if (string.IsNullOrEmpty(s) || s.Length > 256) return words;
+            int start = -1;
+            for (int i = 0; i <= s.Length; i++)
+            {
+                bool boundary = i == s.Length || !char.IsLetterOrDigit(s[i]);
+                if (!boundary && start >= 0 && char.IsUpper(s[i])
+                    && (char.IsLower(s[i - 1]) || char.IsDigit(s[i - 1])
+                        || (i + 1 < s.Length && char.IsUpper(s[i - 1]) && char.IsLower(s[i + 1]))))
+                {
+                    if (i - start >= 3) words.Add(s.Substring(start, i - start).ToLowerInvariant());
+                    start = i;
+                    continue;
+                }
+                if (boundary)
+                {
+                    if (start >= 0 && i - start >= 3) words.Add(s.Substring(start, i - start).ToLowerInvariant());
+                    start = -1;
+                }
+                else if (start < 0) start = i;
+            }
+            return words;
         }
 
         static object ConvertJsonToParam(JNode node, Type targetType)
@@ -490,17 +623,26 @@ namespace AjisaiFlow.UnityAgent.Editor.MCP
         /// トップレベルの呼び出しと、ExecuteUnityTool が rewrite した後の両方から呼ばれる。
         /// ExecuteUnityTool 自体はここでは扱わない (rewrite の前に Invoke 側で処理する)。
         /// </summary>
+        static readonly string[] SearchToolArguments = { "query", "limit", "offset" };
+        static readonly string[] DescribeToolArguments = { "name" };
+
         static bool TryInvokeMetaTool(PendingCall call)
         {
+            // Meta tools read their keys case-insensitively, like ordinary tools bound by
+            // BindArguments, so case variants are accepted and anything else is rejected (#35).
             if (call.ToolName == "SearchUnityTool")
             {
-                string query = call.Arguments["query"].AsString ?? "";
-                if (!ToolResultRequest.ReadInteger(call.Arguments, "limit", 20, out int limit, out string searchError)
-                    || !ToolResultRequest.ReadInteger(call.Arguments, "offset", 0, out int offset, out searchError))
+                string searchError = Invoker.CheckKnownArguments("SearchUnityTool", call.Arguments, SearchToolArguments, ignoreCase: true);
+                string queryKey = searchError == null ? ToolResultRequest.ResolveKey(call.Arguments, "query", true, out searchError) : null;
+                int limit = 20, offset = 0;
+                if (searchError != null
+                    || !ToolResultRequest.ReadInteger(call.Arguments, "limit", 20, out limit, out searchError, ignoreCase: true)
+                    || !ToolResultRequest.ReadInteger(call.Arguments, "offset", 0, out offset, out searchError, ignoreCase: true))
                 {
                     call.SetError(searchError, null, -32602);
                     return true;
                 }
+                string query = (queryKey != null ? call.Arguments[queryKey].AsString : null) ?? "";
                 if (offset < 0 || limit < 1 || limit > ToolResultPager.MaximumLimit)
                 {
                     call.SetError("Error: SearchUnityTool offset must be non-negative and limit must be between 1 and 200.", null, -32602);
@@ -515,7 +657,14 @@ namespace AjisaiFlow.UnityAgent.Editor.MCP
             }
             if (call.ToolName == "DescribeUnityTool")
             {
-                string name = call.Arguments["name"].AsString ?? "";
+                string describeError = Invoker.CheckKnownArguments("DescribeUnityTool", call.Arguments, DescribeToolArguments, ignoreCase: true);
+                string nameKey = describeError == null ? ToolResultRequest.ResolveKey(call.Arguments, "name", true, out describeError) : null;
+                if (describeError != null)
+                {
+                    call.SetError(describeError, null, -32602);
+                    return true;
+                }
+                string name = (nameKey != null ? call.Arguments[nameKey].AsString : null) ?? "";
                 var sw = Stopwatch.StartNew();
                 string res = Handlers.ImplDescribeTool(name);
                 sw.Stop();
