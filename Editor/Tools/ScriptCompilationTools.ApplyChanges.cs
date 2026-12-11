@@ -16,8 +16,11 @@ namespace AjisaiFlow.UnityAgent.Editor.Tools
     /// 難所は、コンパイルが成功すると Unity がドメインを入れ替え、ツールを走らせていた側が消えること。
     /// そこで実行の控え (run) を SessionState に置き、イベントの追跡は [InitializeOnLoadMethod] で
     /// ドメインごとに掛け直す。リロード後のドメインが控えから判定を組み立て、呼び出し側は resumeId で
-    /// 取りに来る。最初の呼び出しはリロードの前に RUNNING を返す。そのために、待っている呼び出しが
-    /// あるときだけ、コンパイル成功の直後にリロードを短く止める (LockReloadAssemblies)。
+    /// 取りに来る。待っている呼び出しがあるときは、コンパイル成功の直後にリロードを短く止めて
+    /// (LockReloadAssemblies) RUNNING を返そうとする。ただし compilationFinished の時点で Unity が
+    /// すでにリロードに入っていることが多く、そのときは止まらずに呼び出しが -32003 で切れる。
+    /// 止めた分は beforeAssemblyReload で必ず返す。返さずにドメインが入れ替わると、Unity 側の回数だけが
+    /// 残り、以後このエディタは二度とリロードしない (0.18.0-alpha.3 で起きた)。
     ///
     /// 控えは RecordAssemblyBaseline の枠 (BaselineKey) とは別のキーに置く。手動の基準線を壊さないため。
     /// </summary>
@@ -107,6 +110,8 @@ namespace AjisaiFlow.UnityAgent.Editor.Tools
         static bool _applyReloadLocked;
         static string _applyReloadLockRunId;
         static long _applyReloadLockedAtTicks;
+        // LockReloadAssemblies を返していないことを、ドメインをまたいで覚えておく印。
+        const string ApplyReloadLockHeldKey = "AjisaiFlow.UnityAgent.ApplyScriptChanges.ReloadLockHeld";
 
         [AgentTool(@"Apply edited scripts in one call: import them, wait for the compile and the domain reload, and return
 ONE verdict on whether the new code is what the editor is running now. It replaces the chain
@@ -128,11 +133,11 @@ resumeId: the id of a run to keep waiting for ('last' = the newest run). With a 
   started and the other arguments except waitSeconds are ignored. A finished run's result can be read
   again any number of times in this editor session.
 
-A SUCCESSFUL COMPILE RELOADS THE DOMAIN, which ends any call that is still running. So expect the
-first call to return verdict RUNNING with a resumeId just before the reload; call
-ApplyScriptChanges(resumeId:'<id>') again and it returns the final verdict once the reloaded editor is
-idle. The run is tracked across the reload. If a call itself comes back as '-32003 Unity reloaded the
-app domain while this call was running', the run kept going: call ApplyScriptChanges(resumeId:'last').
+A SUCCESSFUL COMPILE RELOADS THE DOMAIN, which ends any call that is still running. The first call
+usually comes back as '-32003 Unity reloaded the app domain while this call was running' (sometimes
+as verdict RUNNING with a resumeId). Either way the run kept going and is tracked across the reload:
+call ApplyScriptChanges(resumeId:'last') (or the resumeId shown) and it returns the final verdict once
+the reloaded editor is idle.
 
 The 'verdict:' line is one of:
   LOADED         — compiled and reloaded; the loaded MVIDs match the DLLs on disk. The new code runs.
@@ -412,6 +417,22 @@ a package's source path and imported assets.", Risk = ToolRisk.Caution, RiskExpl
         [InitializeOnLoadMethod]
         static void InitApplyTracker()
         {
+            // LockReloadAssemblies の回数は Unity 側にあり、ドメインが入れ替わっても残る。前のドメインが
+            // 止めたまま入れ替わったなら、ここで解かないと、以後このエディタは二度とリロードしない。
+            if (SessionState.GetBool(ApplyReloadLockHeldKey, false))
+            {
+                SessionState.EraseBool(ApplyReloadLockHeldKey);
+                try
+                {
+                    EditorApplication.UnlockReloadAssemblies();
+                    AgentLogger.Warning(LogTag.Tool, "ApplyScriptChanges released a domain-reload hold left by the previous domain.");
+                }
+                catch (Exception ex)
+                {
+                    AgentLogger.Warning(LogTag.Tool, $"ApplyScriptChanges could not release the previous domain's reload hold: {ex.GetType().Name}: {ex.Message}");
+                }
+            }
+
             _applyActive = null;
             var newest = LoadNewestApplyRun();
             if (newest != null && !newest.IsFinal)
@@ -506,6 +527,9 @@ a package's source path and imported assets.", Risk = ToolRisk.Caution, RiskExpl
 
         static void OnApplyBeforeReload()
         {
+            // リロードが始まるなら、止めていた分を必ず返す。返さずに入れ替わると、Unity 側の回数だけが残る。
+            if (_applyReloadLocked) ReleaseApplyReloadLock();
+
             var run = _applyActive;
             if (run == null || run.IsFinal) return;
             run.ReloadStartTicks = ApplyNow();
@@ -536,6 +560,7 @@ a package's source path and imported assets.", Risk = ToolRisk.Caution, RiskExpl
                 _applyReloadLocked = true;
                 _applyReloadLockRunId = run.Id;
                 _applyReloadLockedAtTicks = ApplyNow();
+                SessionState.SetBool(ApplyReloadLockHeldKey, true);
             }
             catch (Exception ex)
             {
@@ -559,6 +584,7 @@ a package's source path and imported assets.", Risk = ToolRisk.Caution, RiskExpl
             if (!_applyReloadLocked) return;
             _applyReloadLocked = false;
             _applyReloadLockRunId = null;
+            SessionState.EraseBool(ApplyReloadLockHeldKey);
             try
             {
                 EditorApplication.UnlockReloadAssemblies();
