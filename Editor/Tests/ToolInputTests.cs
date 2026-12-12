@@ -28,8 +28,12 @@ namespace AjisaiFlow.UnityAgent.Editor.Tests
         {
             path = AssetDatabase.GenerateUniqueAssetPath("Assets/ToolInput.controller");
             var controller = AnimatorController.CreateAnimatorControllerAtPath(path);
+            foreach (var (type, value) in new[] { ("Bool", "maybe"), ("Int", "1.5"), ("Float", "0.3f"), ("Float", "NaN") })
+                StringAssert.StartsWith("Error:", AnimatorTools.AddAnimatorParameter(path, "Speed", type, value));
+            Assert.IsEmpty(controller.parameters);
             AnimatorTools.AddAnimatorParameter(path, "Speed", "Float", "0.35");
             AnimatorTools.AddAnimatorParameter(path, "Go", "Trigger");
+            Assert.AreEqual(0.35f, controller.parameters[0].defaultFloat);
 
             var machine = controller.layers[0].stateMachine;
             var a = machine.AddState("A");
