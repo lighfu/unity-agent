@@ -79,6 +79,65 @@ Modular Avatar · NDMF · VRCFury · Avatar Optimizer (AAO) · lilToon · FaceEm
 
 繰り返す作業は UnityAgent SDK で独自の MCP ツールとして登録できます。 [シーン検査ツールの登録例](docs/project-tools.md)
 
+### VRChat のアバターを TestBuild Play で確認する（Windows）
+
+UnityAgent に「TestBuild Play でアバター名 ○○ を Build & Test して、OSC で表情の変化を確認して」と依頼できます。SDK にログインし、ビルド先を Windows に設定してください。
+
+1. `StartVRChatTestPlay()` で受信を開始します。VRChat も起動する場合は `launchClient=true` を指定します。Steam 経由でデスクトップ起動を要求し、`--watch-avatars` と `--enable-debug-gui` を指定します。起動済みの場合は設定を変更しません。Steam の確認画面が出ることがあります。
+2. VRChat のアクションメニューで OSC を有効にします。既定の UDP ポート（送信先 9000、受信 9001）を使うため、Gesture Manager などの OSC エミュレーターとの競合に注意してください。 別ポートを使う例は `StartVRChatTestPlay(listenPort=19001, clientPort=19000)` です。起動済みの VRChat では `--osc=19000:127.0.0.1:19001` と対応します。
+3. `StartVRChatBuildTest(avatarRootName="○○")` が返す jobId で `GetVRChatBuildTestResult` を確認します。ローカルワールドのテスト用クライアントでは、成功後に次の自動着用ツールを使えます。通常のクライアントでは「SDK Test Avatars」から対象を選び Apply します。
+4. `GetVRChatTestPlayState()` で切り替え通知の ID と受信値を確認します。対象を確認してから、例えば `SetVRChatTestPlayParameter(name="Smile", type="Bool", value="true")` を送り、`GetVRChatTestPlayState(filter="Smile")` で再確認します。実際のパラメーター名と型に合わせてください。
+5. `StopVRChatTestPlay()` で受信を終了します。Unity のドメインリロードでも受信は終了します。VRChat は起動したままです。
+
+#### ローカルワールドで SDK Test Avatar を自動着用する
+
+`WearVRChatTestAvatar(fileName="Example.vrca", clientPort=19000, expectedParameters="Hat,Smile")` を呼びます。ファイル名はビルド結果の `bundlePath` の末尾、ポートはテスト用 VRChat の OSC 入力先です。`expectedParameters` は対象に固有の OSC 出力名をカンマで区切って指定します。省略時も着替えログ、ローカルプレイヤーの初期化、OSCQuery のローカル ID とパラメーターの存在を確認します。着用中なら再操作しません。同名で再ビルドした内容の一致は判定できません。
+
+- 対象は Windows のデスクトップ版で、SDK の Build & Run からローカルの `.vrcw` を開いた「Local Test」クライアントです。通常の Steam 起動だけでは対象になりません。表示領域は 1280×800、既定のメニュー配置、OSC 有効、起動例のオプションは `--no-vr --watch-avatars --osc=19000:127.0.0.1:19001 -screen-width 1280 -screen-height 800 -screen-fullscreen 0` です。
+- テスト用ウィンドウにフォーカスを移し、マウス操作と Windows OCR で SDK 一覧から選択します。実行中はマウスを動かさないでください。コンパクト表示に変更する場合があります。名前が省略される場合、一覧の順序が異なる場合や先頭 27 件に含まれない場合は失敗することがあります。短い一意な英数字の名前を推奨します。日本語 UI で検証済みです。
+- 初回は Windows の OCR 言語パックと Python 3.11 が必要です。パッケージのルートから次を実行して専用環境を作成します。
+
+```powershell
+$envPath = Join-Path $env:LOCALAPPDATA "AjisaiFlow/UnityAgent/TestPlay"
+py -3.11 -m venv $envPath
+& "$envPath/Scripts/python.exe" -m pip install -r "Editor/Python~/test-play-requirements.txt"
+```
+
+#### 全身と顔を追従撮影する
+
+1. VRChat Worlds SDK と UdonSharp の入った別のテスト用プロジェクトの `Assets` に、[TrackedAvatarCamera](Samples~/TrackedAvatarCamera) フォルダーをコピーします。画面全体が撮影用になるので、デスクトップのローカルテスト専用シーンを使います。
+2. スポーン地点と床のあるシーンで `Tools → UnityAgent → Add tracking cameras to local test scene` を一度実行して保存し、上記の設定で Build & Run します。
+3. 自動着用後、メニューを閉じます。標準のフェイスミラーや HUD も写り込むため、必要に応じてテスト用ウィンドウで F4 と Ctrl+H を使って非表示にします。 `CaptureVRChatTestAvatar(fileName="Example.vrca", view="both", clientPort=19000, expectedParameters="Hat,Smile")` を呼びます。`body` は全身、`face` は顔、`both` は両方です。結果の `image` は Unity プロジェクトの `Library/UnityAgent/TestPlay` に保存した PNG の絶対パスです。
+
+全身用はプレイヤーの位置と目の高さ、顔用は頭ボーンを使い、どちらも体の正面から撮ります。頭の位置を取得できない場合は目の高さを使います。大きな装飾や極端なポーズでは見切れる場合があります。撮影前後で着用を確認し、追従画面の識別マークがない場合や映像が単色の場合は保存しません。
+
+#### 別クライアントから観測する
+
+更新版の TrackedAvatarCamera でワールドを再ビルドします。カメラリグの所有者（通常は最初の入室者）が撮影対象です。後から入ったプレイヤーの画面では、観測者の頭にモニターを配置し、撮影対象の位置と向きにカメラを合わせます。リモート用レイヤーには他の参加者も描画されるため、2 人でのテストを推奨します。
+
+1. 被写体側は上記と同じ設定で起動します。参加者の判別用に `--enable-sdk-log-levels` を指定します。
+2. `StartVRChatTestObserver(profile=5, clientPort=19000, observerPort=19010)` は使用していないテスト用プロファイルで同じローカルワールドへの入室を試みます。プロファイル番号は環境に合わせて変更してください。観測側は OSC を有効にし、連続する 2 ポートを空けておきます。プロセス起動だけでは成功とせず、ログ上の観測者と対象の ID を照合します。入室拒否やタイムアウト時はウィンドウが残る場合があります。
+3. `CaptureVRChatRemotePlayer(clientPort=19010, view="both")` は観測側の画面から撮影します。結果には `viewerId`、`targetId`、`image` が含まれます。対象のアバター名は特定できません。
+
+[VRChat の仕様](https://creators.vrchat.com/avatars/#local-avatar-testing)により、未公開の SDK Test Avatar は本人にだけ表示されます。観測者には切り替え前の姿が表示されます。Local Test でもネットワーク接続と入室確認が必要です。`OnJoinRoomFailed(32752, "Unable to verify player")` の場合は 2 人の同室が成立していません。
+
+#### 着用後の診断
+
+`InspectVRChatTestAvatar(fileName="Example.vrca", expectedParameters="Hat,Smile", clientPort=19000, sampleSeconds=3)` は、Local Test のログと OSCQuery を読み、最後の着替え、ローカルプレイヤー初期化、アバター ID、指定したパラメーターの存在を照合します。メニュー操作や値の書き込みは行いません。
+
+- `confirmed` は着用確認の結果です。重複定義の有無は `duplicateParameters`、警告に記載されたコライダー数は `colliderWarningCount` で別に確認します。警告がない場合は null です。
+- 観測は 0～10 秒、最大 32 項目で、0 秒なら 1 回だけ取得します。約 5 Hz のため短い変化を見逃すことがあります。`changes` は観測した変化の総数、`transitions` は先頭 16 回分の経過ミリ秒と値です。
+- ビルド開始時に元の Expression Parameters を取得できた場合は、`GetVRChatBuildTestResult` の `sourceParameters` に重複の総数と先頭 32 件の添字、型、保存設定、初期値が出ます。ビルド中に追加された定義は実機側の結果と照合してください。
+
+**その他の切り替え方法**
+
+- VRChat で利用可能なお気に入り・最近使用したアバターなどは、受信開始後に `SwitchVRChatTestPlayAvatar(avatarId="avtr_…")` で切り替えを要求できます。オンラインで着用中のアバターにも作用します。`GetVRChatTestPlayState` の `matchingIdReported` は送信後に同じ ID を受信したことだけを示します。拒否時も ID が返るため、対象固有のパラメーターやクライアントログも確認してください。
+- 未公開の SDK テストアバターは、ローカル ID だけでは VRChat が着用を拒否することがあります。Unity 内では `PreviewVRChatTestAvatar(fileName="Example.vrca")` にビルド結果のファイル名を渡すと、対象を自動で読み込み、`Library/UnityAgent/TestPlay.png` に描画します。元のシーンと VRChat の着用状態は変わりません。表情や物理の再現は含みません。
+
+SDK のローカルビルドはアップロードされません。Steam 版の通常起動ではオンラインに接続する場合があり、送信は現在着用中のアバターに作用します。受信値は最後の切り替え通知以降に届いた値で、全パラメーターの現在値やビルドの一致を保証しません。OSC の出力設定がない項目や見た目はクライアント側で確認してください。
+
+[ローカルテストの仕様](https://creators.vrchat.com/avatars/#local-avatar-testing) ・ [OSC の仕様](https://docs.vrchat.com/docs/osc-avatar-parameters)
+
 ## 依存・必要要件
 
 - Unity **2022.3** 以降

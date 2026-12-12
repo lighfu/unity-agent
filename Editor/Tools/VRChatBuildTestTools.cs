@@ -89,6 +89,7 @@ namespace AjisaiFlow.UnityAgent.Editor.Tools
             public string LastProgress;
             public string SdkBuildState;
             public string SdkError;
+            public string SourceParameters;
             public string BundlePath;
             public bool Finished;
             public bool Succeeded;
@@ -115,6 +116,10 @@ editor ticks later. Read the outcome by calling GetVRChatBuildTestResult again u
 It builds through the SDK's public builder API (IVRCSdkAvatarBuilderApi.BuildAndTest): NDMF and
 every other build hook run exactly as when the user clicks Build & Test, and the result is added
 to the SDK's local test avatars. Nothing is uploaded.
+
+For Windows client testing, call StartVRChatTestPlay before building and GetVRChatTestPlayState
+afterwards to observe OSC. For a local desktop BuildAndRun world use WearVRChatTestAvatar
+with the resulting .vrca filename. Build success alone does not confirm the client loaded the avatar.
 
 While the SDK builds, it holds the editor's main thread for most of the build, so other tools
 queue behind it. GetVRChatBuildTestResult and GetEditorState still answer during that time.
@@ -551,6 +556,12 @@ record: the recorded outcome if the build had finished, or state 'lost' if the r
         static void AttachHandlers(BuildTestJob job, object builder)
         {
             var type = builder.GetType();
+            Attach(job, builder, type.GetEvent("OnSdkBuildStart"),
+                new EventHandler<object>((_, target) =>
+                {
+                    var snapshot = VRChatTestParameterAudit.Capture(target as GameObject ?? job.Target);
+                    lock (_lock) job.SourceParameters = snapshot;
+                }));
             Attach(job, builder, type.GetEvent("OnSdkBuildProgress"),
                 new EventHandler<string>((_, status) => { lock (_lock) job.LastProgress = status; }));
             Attach(job, builder, type.GetEvent("OnSdkBuildError"),
@@ -659,6 +670,7 @@ record: the recorded outcome if the build had finished, or state 'lost' if the r
                     if (job.ConsoleSinceIndex >= 0)
                         sb.AppendLine($"The build's console entries: GetConsoleLogs(sinceIndex: {job.ConsoleSinceIndex}).");
                 }
+                if (job.SourceParameters != null) sb.AppendLine($"sourceParameters: {job.SourceParameters}");
                 if (job.Note != null) sb.AppendLine($"note: {job.Note}");
             }
 
