@@ -956,6 +956,10 @@ namespace AjisaiFlow.UnityAgent.Editor.Tools
             newParam.FindPropertyRelative("saved").boolValue = saved;
             newParam.FindPropertyRelative("networkSynced").boolValue = synced;
 
+            // Insertion can zero the first element or copy the preceding custom width.
+            var width = newParam.FindPropertyRelative("bitWidth");
+            if (width != null) width.intValue = ParameterBudget.DefaultBitWidth;
+
             paramsSo.ApplyModifiedProperties();
             EditorUtility.SetDirty(paramsObj);
 
