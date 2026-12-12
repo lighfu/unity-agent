@@ -225,7 +225,7 @@ namespace AjisaiFlow.UnityAgent.Editor.Tools
             return $"Success: Added state '{stateName}' to layer[{layerIndex}].";
         }
 
-        [AgentTool("Add a transition between states. fromState can be 'Any' or 'Entry'. conditions: semicolon-separated, e.g. 'IsOpen=true;Speed>0.5;MyTrigger'. Operators: =true/=false (bool), >/< (float/int), bare name (trigger). Empty = exit time transition. layerIndex defaults to 0.")]
+        [AgentTool("Add a transition between states. fromState can be 'Any' or 'Entry'. conditions: semicolon-separated, e.g. 'IsOpen=true;Speed>0.5;MyTrigger'. Operators: =true/=false (bool), >/< (float/int), bare name (trigger). Empty conditions between regular states enable Exit Time at normalized time 0.75. layerIndex defaults to 0.")]
         public static string AddAnimatorTransition(string controllerPath, string fromState, string toState, string conditions = "", int layerIndex = 0)
         {
             var controller = AssetDatabase.LoadAssetAtPath<AnimatorController>(controllerPath);
@@ -280,6 +280,11 @@ namespace AjisaiFlow.UnityAgent.Editor.Tools
                 var parsedConditions = ParseConditions(conditions, controller);
                 foreach (var c in parsedConditions)
                     transition.AddCondition(c.mode, c.threshold, c.parameter);
+            }
+            else if (!fromState.Equals("Any", StringComparison.OrdinalIgnoreCase))
+            {
+                transition.hasExitTime = true;
+                transition.exitTime = 0.75f;
             }
 
             EditorUtility.SetDirty(controller);

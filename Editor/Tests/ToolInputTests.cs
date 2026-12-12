@@ -3,12 +3,14 @@ using AjisaiFlow.UnityAgent.Editor.MCP;
 using AjisaiFlow.UnityAgent.Editor.Tools;
 using NUnit.Framework;
 using UnityEditor;
+using UnityEditor.Animations;
 using UnityEngine;
 
 namespace AjisaiFlow.UnityAgent.Editor.Tests
 {
     public class ToolInputTests
     {
+        private string path;
         private GameObject avatar;
         private ScriptableObject parameters;
 
@@ -17,6 +19,21 @@ namespace AjisaiFlow.UnityAgent.Editor.Tests
         {
             UnityEngine.Object.DestroyImmediate(avatar);
             UnityEngine.Object.DestroyImmediate(parameters);
+            if (path != null) AssetDatabase.DeleteAsset(path);
+            path = null;
+        }
+
+        [Test]
+        public void AnimatorEditsValidateBeforeWriting()
+        {
+            path = AssetDatabase.GenerateUniqueAssetPath("Assets/ToolInput.controller");
+            var controller = AnimatorController.CreateAnimatorControllerAtPath(path);
+            var machine = controller.layers[0].stateMachine;
+            var a = machine.AddState("A");
+            machine.AddState("B");
+            AnimatorTools.AddAnimatorTransition(path, "A", "B");
+            Assert.IsTrue(a.transitions[0].hasExitTime);
+            Assert.AreEqual(0.75f, a.transitions[0].exitTime);
         }
 
         [TestCase(typeof(AnimationClipTools), "SetAnimationCurve", "bonePath")]
