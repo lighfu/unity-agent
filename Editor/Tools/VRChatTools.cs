@@ -32,13 +32,22 @@ namespace AjisaiFlow.UnityAgent.Editor.Tools
 
         internal static Component FindAvatarDescriptor(string avatarRootName)
         {
+            ResolveDescriptor(avatarRootName, out var descriptor);
+            return descriptor;
+        }
+
+        private static string ResolveDescriptor(string avatarRootName, out Component descriptor)
+        {
+            descriptor = null;
+            var descriptorType = FindVrcType(VrcDescriptorTypeName);
+            if (descriptorType == null) return "Error: VRChat SDK not found. Ensure VRChat Avatar SDK is installed.";
+
             var go = FindGO(avatarRootName);
-            if (go == null) return null;
+            if (go == null) return $"Error: GameObject '{avatarRootName}' not found.";
 
-            var type = FindVrcType(VrcDescriptorTypeName);
-            if (type == null) return null;
-
-            return go.GetComponent(type);
+            descriptor = go.GetComponent(descriptorType);
+            if (descriptor == null) return $"Error: No VRCAvatarDescriptor found on '{avatarRootName}'.";
+            return null;
         }
 
         [AgentTool("Inspect VRCAvatarDescriptor settings (Viewpoint, LipSync, Eye Look, Playable Layers, Lower Body, Expressions, Colliders, Rig). Requires VRChat SDK.")]
@@ -649,21 +658,14 @@ namespace AjisaiFlow.UnityAgent.Editor.Tools
         [AgentTool("List expression parameters from the VRCExpressionParameters asset assigned to the avatar. RAW VRC SDK ONLY — does NOT include parameters added by NDMF/Modular Avatar/VRCFury at build time. Related: ListNDMFParameters returns the full post-build view (recommended companion call when NDMF is installed).")]
         public static string ListVRCExpressionParameters(string avatarRootName)
         {
-            var descriptorType = FindVrcType(VrcDescriptorTypeName);
-            if (descriptorType == null) return "Error: VRChat SDK not found. Ensure VRChat Avatar SDK is installed.";
+            string error = ResolveDescriptor(avatarRootName, out var descriptor);
+            if (error != null) return error;
 
-            var go = FindGO(avatarRootName);
-            if (go == null) return $"Error: GameObject '{avatarRootName}' not found.";
-
-            var descriptor = go.GetComponent(descriptorType);
-            if (descriptor == null) return $"Error: No VRCAvatarDescriptor found on '{avatarRootName}'.";
-
-            var so = new SerializedObject(descriptor);
-            var exprParamsProp = so.FindProperty("expressionParameters");
-            if (exprParamsProp == null || exprParamsProp.objectReferenceValue == null)
+            var paramsObj = ParameterBudgetReader.GetExpressionParametersAsset(descriptor);
+            if (paramsObj == null)
                 return $"No ExpressionParameters assigned on '{avatarRootName}'.";
 
-            var paramsSo = new SerializedObject(exprParamsProp.objectReferenceValue);
+            var paramsSo = new SerializedObject(paramsObj);
             var parameters = paramsSo.FindProperty("parameters");
             if (parameters == null || !parameters.isArray)
                 return "Error: Could not read parameters array.";
@@ -675,7 +677,7 @@ namespace AjisaiFlow.UnityAgent.Editor.Tools
                 sb.AppendLine("[Related] NDMF detected — call ListNDMFParameters('" + avatarRootName + "') for the full build-time view (includes MA/VRCFury/PhysBone/Contact additions).");
             else
                 sb.AppendLine("[Note] Static asset only. NDMF is not installed, so no build-time additions exist for this scene.");
-            sb.AppendLine($"Expression Parameters on '{avatarRootName}' (asset='{exprParamsProp.objectReferenceValue.name}', {parameters.arraySize}):");
+            sb.AppendLine($"Expression Parameters on '{avatarRootName}' (asset='{paramsObj.name}', {parameters.arraySize}):");
 
             int totalCost = 0;
             for (int i = 0; i < parameters.arraySize; i++)
@@ -690,21 +692,10 @@ namespace AjisaiFlow.UnityAgent.Editor.Tools
                 string nameStr = paramName != null ? paramName.stringValue : "?";
                 if (string.IsNullOrEmpty(nameStr)) continue;
 
-                string typeStr = "?";
-                int cost = 0;
-                if (valueType != null)
-                {
-                    switch (valueType.intValue)
-                    {
-                        case 0: typeStr = "Int"; cost = 8; break;
-                        case 1: typeStr = "Float"; cost = 8; break;
-                        case 2: typeStr = "Bool"; cost = 1; break;
-                        default: typeStr = $"Unknown({valueType.intValue})"; break;
-                    }
-                }
-
+                string typeStr = ParameterBudget.TypeName(valueType?.intValue ?? -1);
                 bool isSynced = networkSynced != null && networkSynced.boolValue;
-                if (isSynced) totalCost += cost;
+                int cost = isSynced ? ParameterBudgetReader.BitCost(param) : 0;
+                totalCost += cost;
 
                 float defV = defaultValue?.floatValue ?? 0f;
                 string defaultStr = typeStr == "Bool"
@@ -907,21 +898,13 @@ namespace AjisaiFlow.UnityAgent.Editor.Tools
         [AgentTool("Add a parameter to VRCExpressionParameters. type: Bool, Int, or Float. saved=true persists between sessions. synced=true syncs to other players.")]
         public static string AddVRCExpressionParameter(string avatarRootName, string paramName, string type = "Bool", float defaultValue = 0f, bool saved = true, bool synced = true)
         {
-            var descriptorType = FindVrcType(VrcDescriptorTypeName);
-            if (descriptorType == null) return "Error: VRChat SDK not found.";
+            string error = ResolveDescriptor(avatarRootName, out var descriptor);
+            if (error != null) return error;
 
-            var go = FindGO(avatarRootName);
-            if (go == null) return $"Error: GameObject '{avatarRootName}' not found.";
-
-            var descriptor = go.GetComponent(descriptorType);
-            if (descriptor == null) return $"Error: No VRCAvatarDescriptor found on '{avatarRootName}'.";
-
-            var so = new SerializedObject(descriptor);
-            var exprParamsProp = so.FindProperty("expressionParameters");
-            if (exprParamsProp == null || exprParamsProp.objectReferenceValue == null)
+            var paramsObj = ParameterBudgetReader.GetExpressionParametersAsset(descriptor);
+            if (paramsObj == null)
                 return $"Error: No ExpressionParameters asset assigned on '{avatarRootName}'. Assign one first.";
 
-            var paramsObj = exprParamsProp.objectReferenceValue;
             var paramsSo = new SerializedObject(paramsObj);
             var parameters = paramsSo.FindProperty("parameters");
             if (parameters == null || !parameters.isArray)
@@ -955,15 +938,14 @@ namespace AjisaiFlow.UnityAgent.Editor.Tools
             newParam.FindPropertyRelative("defaultValue").floatValue = defaultValue;
             newParam.FindPropertyRelative("saved").boolValue = saved;
             newParam.FindPropertyRelative("networkSynced").boolValue = synced;
-
             // Insertion can zero the first element or copy the preceding custom width.
             var width = newParam.FindPropertyRelative("bitWidth");
             if (width != null) width.intValue = ParameterBudget.DefaultBitWidth;
+            int cost = synced ? ParameterBudgetReader.BitCost(newParam) : 0;
 
             paramsSo.ApplyModifiedProperties();
             EditorUtility.SetDirty(paramsObj);
 
-            int cost = valueType == 2 ? 1 : 8;
             return $"Success: Added parameter '{paramName}' ({type}, default={defaultValue}, saved={saved}, synced={synced}, cost={cost}bit) to ExpressionParameters.";
         }
 
@@ -1626,21 +1608,13 @@ namespace AjisaiFlow.UnityAgent.Editor.Tools
         [AgentTool("Remove a parameter from VRCExpressionParameters by name. Requires user confirmation.")]
         public static string RemoveVRCExpressionParameter(string avatarRootName, string paramName)
         {
-            var descriptorType = FindVrcType(VrcDescriptorTypeName);
-            if (descriptorType == null) return "Error: VRChat SDK not found.";
+            string error = ResolveDescriptor(avatarRootName, out var descriptor);
+            if (error != null) return error;
 
-            var go = FindGO(avatarRootName);
-            if (go == null) return $"Error: GameObject '{avatarRootName}' not found.";
-
-            var descriptor = go.GetComponent(descriptorType);
-            if (descriptor == null) return $"Error: No VRCAvatarDescriptor found on '{avatarRootName}'.";
-
-            var so = new SerializedObject(descriptor);
-            var exprParamsProp = so.FindProperty("expressionParameters");
-            if (exprParamsProp == null || exprParamsProp.objectReferenceValue == null)
+            var paramsObj = ParameterBudgetReader.GetExpressionParametersAsset(descriptor);
+            if (paramsObj == null)
                 return $"Error: No ExpressionParameters asset assigned on '{avatarRootName}'.";
 
-            var paramsObj = exprParamsProp.objectReferenceValue;
             var paramsSo = new SerializedObject(paramsObj);
             var parameters = paramsSo.FindProperty("parameters");
             if (parameters == null || !parameters.isArray)

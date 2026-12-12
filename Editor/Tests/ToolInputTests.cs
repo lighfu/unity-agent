@@ -36,6 +36,7 @@ namespace AjisaiFlow.UnityAgent.Editor.Tests
             void CheckCost(int bits)
             {
                 Assert.AreEqual(bits, parameters.GetType().GetMethod("CalcTotalCost", Type.EmptyTypes).Invoke(parameters, null));
+                StringAssert.Contains($"Static Synced Cost: {bits}/256", VRChatTools.ListVRCExpressionParameters(avatar.name));
             }
             StringAssert.Contains("cost=8bit", Add("Int"));
             so.Update();
@@ -65,6 +66,7 @@ namespace AjisaiFlow.UnityAgent.Editor.Tests
                 CheckCost(3);
             }
             else CheckCost(17);
+            StringAssert.Contains("cost=0bit", VRChatTools.AddVRCExpressionParameter(avatar.name, "Local", "Int", synced: false));
         }
     }
 }
