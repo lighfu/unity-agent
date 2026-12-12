@@ -113,14 +113,12 @@ namespace AjisaiFlow.UnityAgent.Editor.Tools
             if (!string.IsNullOrEmpty(iconPath) && icon == null)
                 return $"Error: Icon texture not found at '{iconPath}'.";
 
-            var comp = MAComponentFactory.AddMenuItem(go, type,
-                string.IsNullOrEmpty(paramName) ? null : paramName,
-                value, synced, saved, isDefault, icon);
+            var effectiveParam = string.IsNullOrEmpty(paramName) ? go.name : paramName;
+            var comp = MAComponentFactory.AddMenuItem(go, type, effectiveParam, value, synced, saved, isDefault, icon);
 
             if (comp == null)
                 return $"Error: Invalid type '{type}'. Valid types: Toggle, Button, SubMenu, RadialPuppet.";
 
-            var effectiveParam = string.IsNullOrEmpty(paramName) ? go.name : paramName;
             return $"Success: Added ModularAvatarMenuItem to '{goName}' (type={type}, param='{effectiveParam}', value={value}, default={isDefault}, synced={synced}, saved={saved}{(icon != null ? $", icon='{iconPath}'" : "")}).";
         }
 
