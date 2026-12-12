@@ -1,0 +1,49 @@
+{
+    "name": "AjisaiFlow.UnityAgent.Editor.MA.Tests",
+    "rootNamespace": "AjisaiFlow.UnityAgent.Editor.Tests",
+    "references": [
+        "AjisaiFlow.UnityAgent.Editor",
+        "nadena.dev.ndmf",
+        "nadena.dev.modular-avatar.core",
+        "nadena.dev.ndmf.runtime"
+    ],
+    "includePlatforms": [
+        "Editor"
+    ],
+    "excludePlatforms": [],
+    "allowUnsafeCode": false,
+    "overrideReferences": true,
+    "precompiledReferences": [
+        "VRCSDKBase.dll",
+        "VRCSDK3A.dll",
+        "nunit.framework.dll"
+    ],
+    "autoReferenced": false,
+    "defineConstraints": [
+        "UNITY_INCLUDE_TESTS",
+        "NDMF_1_15",
+        "MODULAR_AVATAR",
+        "VRC_AVATARS"
+    ],
+    "optionalUnityReferences": [
+        "TestAssemblies"
+    ],
+    "versionDefines": [
+        {
+            "name": "nadena.dev.ndmf",
+            "expression": "1.15.0",
+            "define": "NDMF_1_15"
+        },
+        {
+            "name": "nadena.dev.modular-avatar",
+            "expression": "",
+            "define": "MODULAR_AVATAR"
+        },
+        {
+            "name": "com.vrchat.avatars",
+            "expression": "",
+            "define": "VRC_AVATARS"
+        }
+    ],
+    "noEngineReferences": false
+}
