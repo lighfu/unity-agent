@@ -6,11 +6,33 @@
 
 ## [Unreleased]
 
+## [0.18.0-beta.2] - 2026-12-12
+
+### Added
+
+- `AddVRCExpressionsMenuToggle` で、アバターの Expression Parameters に宣言が見つからない場合も Toggle を追加し、結果に対象のパラメーター名と警告を表示します。ビルド時に追加するパラメーターも指定できます。#54
+
+### Fixed
+
+- `AddVRCExpressionParameter` で Int・Float の追加時に同期幅を既定の 8 bit に設定します。空の配列や、末尾に独自の幅を持つ配列でも同じ精度で追加できます。#48
+- Expression Parameters の一覧と追加結果に SDK の実効ビット幅を反映し、非同期の項目は 0 bit として表示します。#49
+- MCP で `bonePath` に空文字を指定するとルートのアニメーションカーブを設定・削除でき、`exclusionNames` に空文字を指定すると PhysBone の除外をすべて解除できます。引数の省略は引き続きエラーになります。#50
+- `AddAnimatorTransition` で通常ステート間の条件を空にすると、Exit Time が正規化時間 0.75 で有効になります。#51
+- `Speed>oops` などの解釈できない条件は遷移を作成する前にエラーとして返します。宣言済みの Trigger は名前だけで指定できます。#52
+- `AddAnimatorParameter` で初期値を指定した場合は、型に合っていることを確認してから追加します。初期値は省略できます。#53
+
+## [0.18.0-beta.1] - 2026-12-12
+
 ### Fixed
 
 - Unity 6000.0.67f1 で UnityAgent のコンパイルを修正。ライトの `Area` 指定を維持し、Rigidbody の減衰とシェーダーステージを各 Unity バージョンの API で扱う。
 - Unity 6 で IMGUI の描画・プロパティ・統合命令を取得できるようにした。Unity 2022.3 でも従来の呼び出し形式で動作する。
 - メタファイルの修正により Unity 6 で Canvas UI の検査・操作ツールとテストを読み込めるようにした。
+
+## [0.18.0-alpha.4] - 2026-12-11
+
+### Fixed
+
 - `ApplyScriptChanges` を一度使うと、その Unity がスクリプトを直してもドメインをリロードしなくなる問題（0.18.0-alpha.3）。コンパイル成功の直後に掛けたリロードの停止（`LockReloadAssemblies`）が、リロードをまたいで残っていた。リロードが始まる直前に停止を解き、前のドメインが残した停止もリロード後に解く。最初の呼び出しはリロードで切れることが多いので、説明文を、`resumeId:'last'` で呼び直す形に改めた
 
 ## [0.18.0-alpha.3] - 2026-12-11
