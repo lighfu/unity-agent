@@ -219,6 +219,7 @@ namespace AjisaiFlow.UnityAgent.Editor.Tools
         // ─── Upload ───
 
         [AgentTool("Build and publish an avatar to VRChat (SDK 'Build & Publish'). Visibility defaults to PRIVATE. " +
+            "Private uploads require the private avatar upload switch in MCP Settings. " +
             "visibility='public' requires confirmPublic=true (set it only after the human user explicitly approved, e.g. via AskUser) AND a native dialog the user must accept. " +
             "NEW avatars (PipelineManager has no blueprint ID) require contentName and thumbnailPath (png/jpg, cropped to 800x600 by the SDK). " +
             "Updates keep the existing name/description/tags/visibility unless overridden; thumbnailPath is optional. " +
@@ -240,7 +241,32 @@ namespace AjisaiFlow.UnityAgent.Editor.Tools
             string thumbnailPath = "",
             bool confirmPublic = false,
             int timeoutSeconds = 1800)
+            => StartAvatarUpload(avatarRootName, contentName, description, tags, visibility, thumbnailPath,
+                confirmPublic, timeoutSeconds, false, null);
+
+        [AgentTool("Upload a PRIVATE test avatar to the signed-in VRChat account for multiplayer testing. " +
+            "Requires the user's private upload toggle in MCP Settings. For a new avatar use an unlinked active root, " +
+            "contentName and thumbnailPath (PNG/JPG). To replace your existing private test avatar, supply its " +
+            "exact blueprint ID as expectedAvatarId. SDK copyright prompts need user action unless auto-consent is enabled. " +
+            "Poll GetVRChatAvatarUploadResult(jobId, waitSeconds:50).",
+            Category = "VRChat Publishing", Risk = ToolRisk.Caution, RiskExplicit = true)]
+        public static IEnumerator UploadPrivateVRChatAvatar(string avatarRootName, string contentName = "",
+            string thumbnailPath = "", string expectedAvatarId = "", string description = "", string tags = "",
+            int timeoutSeconds = 1800)
+            => StartAvatarUpload(avatarRootName, contentName, description, tags, "private", thumbnailPath,
+                false, timeoutSeconds, true, expectedAvatarId);
+
+        private static IEnumerator StartAvatarUpload(string avatarRootName, string contentName, string description,
+            string tags, string visibility, string thumbnailPath, bool confirmPublic, int timeoutSeconds,
+            bool privateOnly, string expectedAvatarId)
         {
+            if ((privateOnly || string.Equals(visibility?.Trim(), "private", StringComparison.OrdinalIgnoreCase))
+                && !AgentSettings.MCPAllowPrivateAvatarUpload)
+            {
+                yield return "Error: " + PrivateAvatarUpload.Disabled;
+                yield break;
+            }
+
             // Single flight first (#33): a caller whose previous call was abandoned by its MCP client
             // must get the running job back, never a second upload of the same avatar.
             var running = FindRunningUpload();
@@ -315,12 +341,28 @@ namespace AjisaiFlow.UnityAgent.Editor.Tools
             var pm = go.GetComponent(pmType);
             if (pm == null)
             {
+                if (visibility == "" && !AgentSettings.MCPAllowPrivateAvatarUpload)
+                {
+                    yield return "Error: " + PrivateAvatarUpload.Disabled;
+                    yield break;
+                }
                 pm = Undo.AddComponent(go, pmType);
                 note = "a PipelineManager was added to the avatar root (the SDK refuses to build without one).";
             }
             var blueprintField = pmType.GetField("blueprintId");
+            if (privateOnly && (pm == null || blueprintField?.FieldType != typeof(string)))
+            {
+                yield return "Error: Cannot verify the avatar blueprint ID.";
+                yield break;
+            }
             string blueprintId = blueprintField?.GetValue(pm) as string ?? "";
             bool isNew = string.IsNullOrWhiteSpace(blueprintId);
+
+            if (privateOnly)
+            {
+                string error = PrivateAvatarUpload.CheckTarget(AgentSettings.MCPAllowPrivateAvatarUpload, expectedAvatarId, blueprintId);
+                if (error != null) { yield return "Error: " + error; yield break; }
+            }
 
             string resolvedThumbnail = null;
             if (!string.IsNullOrWhiteSpace(thumbnailPath))
@@ -377,6 +419,12 @@ namespace AjisaiFlow.UnityAgent.Editor.Tools
                 }
                 avatarData = fetch.Value;
                 previousStatus = GetProp(avatarData, "ReleaseStatus") as string;
+                if (privateOnly)
+                {
+                    string error = PrivateAvatarUpload.CheckRemote(expectedAvatarId, GetProp(avatarData, "ID") as string,
+                        previousStatus, GetProp(avatarData, "AuthorId") as string, GetProp(currentUser, "id") as string);
+                    if (error != null) { yield return "Error: " + error; yield break; }
+                }
                 if (!string.IsNullOrWhiteSpace(contentName)) SetProp(avatarData, "Name", contentName.Trim());
                 if (!string.IsNullOrWhiteSpace(description)) SetProp(avatarData, "Description", description);
                 if (!string.IsNullOrWhiteSpace(tags)) SetProp(avatarData, "Tags", ParseTags(tags));
@@ -385,7 +433,18 @@ namespace AjisaiFlow.UnityAgent.Editor.Tools
                 if (GetProp(avatarData, "Tags") == null) SetProp(avatarData, "Tags", new List<string>());
             }
 
-            string finalStatus = GetProp(avatarData, "ReleaseStatus") as string ?? "private";
+            string finalStatus = GetProp(avatarData, "ReleaseStatus") as string;
+            if (privateOnly && finalStatus != "private")
+            {
+                yield return "Error: Could not verify private visibility in the SDK.";
+                yield break;
+            }
+            finalStatus ??= "private";
+            if (finalStatus == "private" && !AgentSettings.MCPAllowPrivateAvatarUpload)
+            {
+                yield return "Error: " + PrivateAvatarUpload.Disabled;
+                yield break;
+            }
             bool becomesPublic = finalStatus == "public" && (isNew || previousStatus != "public");
             if (becomesPublic)
             {
@@ -471,6 +530,7 @@ namespace AjisaiFlow.UnityAgent.Editor.Tools
             {
                 Id = AvatarJobPrefix + Guid.NewGuid().ToString("N").Substring(0, 8),
                 IsWorld = false,
+                PrivateTest = privateOnly,
                 Subject = AvatarAnatomyTools.GetHierarchyPathInternal(go),
                 ContentName = GetProp(avatarData, "Name") as string ?? avatarRootName,
                 IsNew = isNew,
@@ -481,7 +541,18 @@ namespace AjisaiFlow.UnityAgent.Editor.Tools
                 TimeoutSeconds = Mathf.Clamp(timeoutSeconds, 60, 7200),
                 Note = note,
                 Builder = builder,
-                StartSdk = token => (Task)buildAndUpload.Invoke(builder, new object[] { go, avatarData, resolvedThumbnail, token }),
+                StartSdk = token =>
+                {
+                    // The job starts several ticks later. Recheck consent and the scene binding after all waits.
+                    if (finalStatus == "private" && !AgentSettings.MCPAllowPrivateAvatarUpload)
+                        throw new InvalidOperationException(PrivateAvatarUpload.Disabled);
+                    if (privateOnly && (string.IsNullOrEmpty(CurrentAccountId()) || CurrentAccountId() != GetProp(currentUser, "id") as string))
+                        throw new InvalidOperationException("VRChat account changed before upload.");
+                    if (privateOnly && (pm == null || go.GetComponent(pmType) != pm ||
+                        (blueprintField.GetValue(pm) as string ?? "") != blueprintId))
+                        throw new InvalidOperationException("Avatar blueprint changed before upload.");
+                    return (Task)buildAndUpload.Invoke(builder, new object[] { go, avatarData, resolvedThumbnail, token });
+                },
                 BuildStateProp = buildStateProp,
                 UploadStateProp = uploadStateProp,
                 Anchor = go,
@@ -505,12 +576,12 @@ namespace AjisaiFlow.UnityAgent.Editor.Tools
             sb.AppendLine("state: starting (the SDK build begins a few editor ticks after this reply)");
             if (note != null) sb.AppendLine($"note: {note}");
             sb.AppendLine($"Poll with GetVRChatAvatarUploadResult(jobId:'{job.Id}', waitSeconds:50) until state is succeeded, failed or lost.");
-            sb.AppendLine("Do NOT call UploadVRChatAvatar again to retry: while this upload runs it returns this jobId instead of starting a second upload.");
+            sb.AppendLine("Do NOT retry the avatar upload: while this upload runs it returns this jobId instead of starting a second upload.");
             sb.Append("The SDK holds the main thread during the build; GetVRChatAvatarUploadResult and GetEditorState keep answering.");
             yield return sb.ToString();
         }
 
-        [AgentTool(@"Read the outcome of an UploadVRChatAvatar job.
+        [AgentTool(@"Read the outcome of an UploadVRChatAvatar or UploadPrivateVRChatAvatar job.
 
 state: starting / building / uploading / running / finishing / cancelling / succeeded / failed / lost.
   starting..cancelling  still running: call again. Reports elapsed time, the SDK's build and upload
@@ -1047,6 +1118,8 @@ record: the recorded outcome if the upload had finished, or state 'lost' if the 
             // Set at start, read-only afterwards.
             public string Id;
             public bool IsWorld;
+            public bool PrivateTest;
+            public UnityEngine.UIElements.VisualElement ConsentSection;
             /// <summary>Hierarchy path of the avatar, or the world's scene path.</summary>
             public string Subject;
             public string ContentName;
@@ -1338,6 +1411,22 @@ record: the recorded outcome if the upload had finished, or state 'lost' if the 
             }
 
             double now = EditorApplication.timeSinceStartup;
+            if (job.ConsentSection != null)
+            {
+                try
+                {
+                    if (now >= job.Deadline || job.GraceDeadline > 0 || job.BuildState == "Building" ||
+                        job.UploadState == "Uploading" || job.Pm == null ||
+                        (!job.IsNew && CurrentBlueprintId(job) != job.BlueprintIdBefore) ||
+                        AvatarUploadConsent.TrySubmit(job.ConsentSection))
+                        job.ConsentSection = null;
+                }
+                catch (Exception ex)
+                {
+                    job.ConsentSection = null;
+                    Debug.LogWarning("[UnityAgent] Please answer the SDK copyright prompt manually. " + Describe(ex));
+                }
+            }
             if (job.GraceDeadline <= 0)
             {
                 if (now > job.Deadline)
@@ -1374,6 +1463,7 @@ record: the recorded outcome if the upload had finished, or state 'lost' if the 
             try
             {
                 // Returns at the SDK's first await; the build itself runs on later ticks.
+                if (job.PrivateTest) job.ConsentSection = AvatarUploadConsent.CaptureBuilder();
                 task = job.StartSdk(job.Cts.Token);
             }
             catch (Exception e)
@@ -1489,6 +1579,7 @@ record: the recorded outcome if the upload had finished, or state 'lost' if the 
             job.Cts = null;
             job.Builder = null;
             job.StartSdk = null;
+            job.ConsentSection = null;
             job.Anchor = null;
             job.Pm = null;
             job.PostStep = null;
@@ -1714,6 +1805,9 @@ record: the recorded outcome if the upload had finished, or state 'lost' if the 
             var load = credType?.GetMethod("Load", BindingFlags.Public | BindingFlags.Static, null, Type.EmptyTypes, null);
             return load != null && load.Invoke(null, null) is bool b && b;
         }
+
+        internal static string CurrentAccountId()
+            => GetProp(GetStaticProp(VRChatTools.FindVrcType(ApiUserTypeName), "CurrentUser"), "id") as string;
 
         private static string DescribeAuthState(Type apiUserType)
         {

@@ -567,6 +567,16 @@ namespace AjisaiFlow.UnityAgent.Editor
             SetDisabledSkills(skills);
         }
 
+        public static bool MCPAllowPrivateAvatarUpload
+        {
+            get => SettingsStore.GetBool("UnityAgent_MCPAllowPrivateAvatarUpload", false);
+            set
+            {
+                if (!value) Tools.AvatarUploadConsent.SetEnabled(false);
+                SettingsStore.SetBool("UnityAgent_MCPAllowPrivateAvatarUpload", value);
+            }
+        }
+
         // ─── Disabled Tools / Enabled External Tools ───
 
         /// <summary>
@@ -577,6 +587,8 @@ namespace AjisaiFlow.UnityAgent.Editor
         {
             if (isExternal)
                 return GetEnabledExternalTools().Contains(toolName);
+            if (toolName == nameof(Tools.VRChatUploadTools.UploadPrivateVRChatAvatar) && !MCPAllowPrivateAvatarUpload)
+                return false;
             return !GetDisabledTools().Contains(toolName);
         }
 

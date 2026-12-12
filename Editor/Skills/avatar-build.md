@@ -46,7 +46,9 @@ Verify the configuration is correct:
 If not authenticated, open the Control Panel with `OpenVRChatSdkControlPanel` and ask the user to log in.
 
 ### 5. Build & Publish
-Start the upload with the upload tool. Visibility defaults to **private**:
+For private multiplayer testing use `UploadPrivateVRChatAvatar` with the private avatar upload switch enabled by the user in MCP Settings. New avatars need an unlinked root, contentName and thumbnailPath. Only update an owned private test avatar with its matching expectedAvatarId. The user can authorize automatic SDK copyright confirmation in MCP Settings. Approval persists across restarts for the same project, account and agreement. Never enable it for them. If a dialog remains, ask the user to answer it. Poll the same job reader below.
+
+The general upload tool requires Dangerous. Private uploads also require the switch. Existing avatars retain their visibility by default:
 ```
 <tool name="UploadVRChatAvatar">
 <arg name="avatarRootName">avatarRootName</arg>
