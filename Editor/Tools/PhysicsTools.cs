@@ -231,13 +231,19 @@ namespace AjisaiFlow.UnityAgent.Editor.Tools
             Undo.RecordObject(rb, "Configure Rigidbody via Agent");
 
             if (mass >= 0) rb.mass = mass;
+#if UNITY_6000_0_OR_NEWER
+            if (drag >= 0) rb.linearDamping = drag;
+            if (angularDrag >= 0) rb.angularDamping = angularDrag;
+#else
             if (drag >= 0) rb.drag = drag;
             if (angularDrag >= 0) rb.angularDrag = angularDrag;
+#endif
             if (useGravity >= 0) rb.useGravity = useGravity != 0;
             if (isKinematic >= 0) rb.isKinematic = isKinematic != 0;
 
             EditorUtility.SetDirty(rb);
-            return $"Success: Configured Rigidbody on '{goName}' (mass={rb.mass}, drag={rb.drag}, angDrag={rb.angularDrag}, gravity={rb.useGravity}, kinematic={rb.isKinematic}).";
+            var (linearDamping, angularDamping) = GetRigidbodyDamping(rb);
+            return $"Success: Configured Rigidbody on '{goName}' (mass={rb.mass}, drag={linearDamping}, angDrag={angularDamping}, gravity={rb.useGravity}, kinematic={rb.isKinematic}).";
         }
 
         [AgentTool("Inspect a Rigidbody and show all settings.")]
@@ -252,8 +258,9 @@ namespace AjisaiFlow.UnityAgent.Editor.Tools
             var sb = new StringBuilder();
             sb.AppendLine($"Rigidbody on '{goName}':");
             sb.AppendLine($"  Mass: {rb.mass}");
-            sb.AppendLine($"  Drag: {rb.drag}");
-            sb.AppendLine($"  Angular Drag: {rb.angularDrag}");
+            var (linearDamping, angularDamping) = GetRigidbodyDamping(rb);
+            sb.AppendLine($"  Drag: {linearDamping}");
+            sb.AppendLine($"  Angular Drag: {angularDamping}");
             sb.AppendLine($"  Use Gravity: {rb.useGravity}");
             sb.AppendLine($"  Is Kinematic: {rb.isKinematic}");
             sb.AppendLine($"  Interpolation: {rb.interpolation}");
@@ -261,6 +268,15 @@ namespace AjisaiFlow.UnityAgent.Editor.Tools
             sb.AppendLine($"  Constraints: {rb.constraints}");
 
             return sb.ToString().TrimEnd();
+        }
+
+        private static (float linear, float angular) GetRigidbodyDamping(Rigidbody rb)
+        {
+#if UNITY_6000_0_OR_NEWER
+            return (rb.linearDamping, rb.angularDamping);
+#else
+            return (rb.drag, rb.angularDrag);
+#endif
         }
 
         // =================================================================

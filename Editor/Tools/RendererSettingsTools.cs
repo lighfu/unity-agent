@@ -132,7 +132,7 @@ reflectionProbes: 0=Off, 1=BlendProbes, 2=BlendProbesAndSkybox, 3=Simple.")]
         // Light
         // =================================================================
 
-        [AgentTool("Add a Light component to a GameObject. type: Directional, Point, Spot, Area. color is hex (e.g. '#FFFFFF').")]
+        [AgentTool("Add a Light component to a GameObject. type: Directional, Point, Spot, Rectangle (alias: Area). color is hex (e.g. '#FFFFFF').")]
         public static string AddLight(string goName, string type = "Point", string color = "#FFFFFF", float intensity = 1f, float range = 10f, float spotAngle = 30f)
         {
             var go = FindGO(goName);
@@ -144,8 +144,9 @@ reflectionProbes: 0=Off, 1=BlendProbes, 2=BlendProbesAndSkybox, 3=Simple.")]
                 case "directional": lightType = LightType.Directional; break;
                 case "point": lightType = LightType.Point; break;
                 case "spot": lightType = LightType.Spot; break;
-                case "area": lightType = LightType.Area; break;
-                default: return $"Error: Unknown light type '{type}'. Valid: Directional, Point, Spot, Area.";
+                case "area":
+                case "rectangle": lightType = LightType.Rectangle; break;
+                default: return $"Error: Unknown light type '{type}'. Valid: Directional, Point, Spot, Rectangle (Area).";
             }
 
             var light = Undo.AddComponent<Light>(go);

@@ -32,6 +32,13 @@ namespace AjisaiFlow.UnityAgent.Editor.Tools
         // request timeout with no output at all.
         private const int DefaultMaxPasses = 16;
 
+        // Unity 6 maps the legacy Surface enum value to the ray tracing stage.
+#if UNITY_6000_0_OR_NEWER
+        private const ShaderType LegacySurfaceStage = ShaderType.RayTracing;
+#else
+        private const ShaderType LegacySurfaceStage = ShaderType.Surface;
+#endif
+
         [AgentTool(@"Compile specific shader variants for real and report per-pass success, errors and BYTECODE SIZE.
 Use this instead of ShaderUtil.GetShaderMessages / ShaderHasError when verifying a shader edit:
 those only report variants the editor already happened to compile, so they return 'no errors'
@@ -45,7 +52,7 @@ passes: ';' separated pass names, LightMode tag values, or 0-based indices (all 
   'FORWARD_DELTA' vs 'Add'), and one name can cover two different passes.
   Call ListShaderPasses to see the index, name and tag of every pass.
 platform: d3d11 (default) | vulkan | metal | glcore | gles3 | switch | ps4 | gamecore.
-shaderType: fragment (default) | vertex | geometry | hull | domain.
+shaderType: fragment (default) | vertex | geometry | hull | domain | raytracing.
 subshaderIndex: -1 (default) uses the active subshader.
 maxPasses: safety cap on how many passes to compile (default 16).
 
@@ -431,7 +438,10 @@ CompileShaderVariants is case-insensitive, so either spelling selects the same p
         private static readonly ShaderType[] InspectedStages =
         {
             ShaderType.Vertex, ShaderType.Fragment, ShaderType.Geometry,
-            ShaderType.Hull, ShaderType.Domain, ShaderType.Surface,
+            ShaderType.Hull, ShaderType.Domain, ShaderType.RayTracing,
+#if !UNITY_6000_0_OR_NEWER
+            LegacySurfaceStage,
+#endif
         };
 
         // Fully qualified on purpose: this file already opens UnityEditor.Rendering, and a bare
@@ -520,13 +530,20 @@ CompileShaderVariants is case-insensitive, so either spelling selects the same p
                 case "gles3":
                 case "gles3x": result = ShaderCompilerPlatform.GLES3x; return true;
                 case "gles2":
+#if UNITY_2023_1_OR_NEWER
+                case "gles20":
+                    result = ShaderCompilerPlatform.None;
+                    error = "Error: OpenGL ES 2.0 is unavailable in this Unity version. Use gles3 instead.";
+                    return false;
+#else
                 case "gles20": result = ShaderCompilerPlatform.GLES20; return true;
+#endif
                 case "switch": result = ShaderCompilerPlatform.Switch; return true;
                 case "ps4": result = ShaderCompilerPlatform.PS4; return true;
                 case "gamecore": result = ShaderCompilerPlatform.GameCoreXboxOne; return true;
                 default:
                     result = ShaderCompilerPlatform.None;
-                    error = $"Error: unknown platform '{platform}'. Use d3d11 | vulkan | metal | glcore | gles3 | gles2 | switch | ps4 | gamecore.";
+                    error = $"Error: unknown platform '{platform}'. Use d3d11 | vulkan | metal | glcore | gles3 | switch | ps4 | gamecore.";
                     return false;
             }
         }
@@ -546,10 +563,11 @@ CompileShaderVariants is case-insensitive, so either spelling selects the same p
                 case "geom": result = ShaderType.Geometry; return true;
                 case "hull": result = ShaderType.Hull; return true;
                 case "domain": result = ShaderType.Domain; return true;
-                case "surface": result = ShaderType.Surface; return true;
+                case "raytracing": result = ShaderType.RayTracing; return true;
+                case "surface": result = LegacySurfaceStage; return true;
                 default:
                     result = ShaderType.Fragment;
-                    error = $"Error: unknown shaderType '{shaderType}'. Use fragment | vertex | geometry | hull | domain | surface.";
+                    error = $"Error: unknown shaderType '{shaderType}'. Use fragment | vertex | geometry | hull | domain | raytracing | surface.";
                     return false;
             }
         }

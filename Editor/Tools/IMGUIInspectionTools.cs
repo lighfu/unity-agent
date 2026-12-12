@@ -331,8 +331,14 @@ namespace AjisaiFlow.UnityAgent.Editor.Tools
         static IList ReadInstructions(MethodInfo method)
         {
             if (method == null) return Array.Empty<object>();
-            var list = (IList)Activator.CreateInstance(method.GetParameters()[0].ParameterType);
-            method.Invoke(null, new object[] { list });
+            var parameters = method.GetParameters();
+            var list = (IList)Activator.CreateInstance(parameters[0].ParameterType);
+            // Unity 6 adds an includeStackTraces flag to the draw, property and unified readers.
+            // The report only uses instruction metadata, so it can skip collecting stack traces.
+            var arguments = parameters.Length == 2 && parameters[1].ParameterType == typeof(bool)
+                ? new object[] { list, false }
+                : new object[] { list };
+            method.Invoke(null, arguments);
             return list;
         }
 
