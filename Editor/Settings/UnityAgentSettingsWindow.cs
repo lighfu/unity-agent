@@ -2171,6 +2171,19 @@ namespace AjisaiFlow.UnityAgent.Editor
             };
             parent.Add(riskDropdown);
 
+            AddSwitchRow(parent, AgentSettings.MCPAllowPrivateAvatarUpload,
+                _ => M("VRChatアバターの非公開アップロードを許可"),
+                value =>
+                {
+                    AgentSettings.MCPAllowPrivateAvatarUpload = value;
+                    EditorApplication.delayCall += RebuildContentArea;
+                    return value;
+                });
+            if (AgentSettings.MCPAllowPrivateAvatarUpload)
+                AddSwitchRow(parent, Tools.AvatarUploadConsent.Enabled,
+                    _ => M("非公開テスト用の著作権確認に自動同意（再起動後も有効）"),
+                    Tools.AvatarUploadConsent.SetEnabled);
+
             // Token row
             string token = AgentSettings.MCPServerToken;
             if (string.IsNullOrEmpty(token)) token = "(not generated yet)";

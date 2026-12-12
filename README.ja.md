@@ -79,6 +79,13 @@ Modular Avatar · NDMF · VRCFury · Avatar Optimizer (AAO) · lilToon · FaceEm
 
 繰り返す作業は UnityAgent SDK で独自の MCP ツールとして登録できます。 [シーン検査ツールの登録例](docs/project-tools.md)
 
+### VRChat で非公開アバターを使った複数人テスト
+
+1. SDK にログインし、UnityAgent > MCP Settings で「VRChatアバターの非公開アップロードを許可」をオンにします。初期値はオフです。リスク上限は Caution で使えます。従来の `UploadVRChatAvatar` による非公開アップロードにもこの許可が必要です。
+2. 必要な場合だけ「非公開テスト用の著作権確認に自動同意」をオンにし、SDK の同意文を確認します。**同意画面のバイパスは自己責任です。アカウント凍結のリスクがあります。** 承認すると、このプロジェクトのユーザー設定に保存され、Unity の再起動後も同じアカウント・同じ同意文に限り、 `UploadPrivateVRChatAvatar` を実行するたびに SDK の著作権確認を自動で進めます。自動同意または非公開アップロードの許可をオフにすると承認を削除します。確認をキャンセルしても新しい承認は保存されません。別の文面やネイティブダイアログは手動で確認してください。
+3. 未連携のアバターに `UploadPrivateVRChatAvatar(avatarRootName="Test", contentName="Private Test", thumbnailPath="Assets/Test.png")` を実行します。既存の自分の非公開アバターを更新する場合のみ、対象と一致する `expectedAvatarId` を指定します。
+4. `GetVRChatAvatarUploadResult(jobId="…", waitSeconds=50)` で成功を確認します。アップロードした本人がアバターを着用し、同じインスタンスの別プレイヤーから表示や同期を確認します。許可をオフにしても開始済みの SDK 処理は取り消されません。
+
 ### VRChat のアバターを TestBuild Play で確認する（Windows）
 
 UnityAgent に「TestBuild Play でアバター名 ○○ を Build & Test して、OSC で表情の変化を確認して」と依頼できます。SDK にログインし、ビルド先を Windows に設定してください。

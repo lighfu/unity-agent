@@ -575,5 +575,11 @@
   "ブラウザごしにやり取りする": "Talks through a web browser",
   "手でコピーして貼り付ける": "Copy and paste by hand",
   "外部のエージェントが UnityAgent につなぐ": "External agents connect to UnityAgent",
+  "VRChat SDKにログインし、著作権の同意文を取得できる状態で再試行してください。": "Sign in to the VRChat SDK and retry once the copyright agreement is available.",
+  "著作権の確認を自動化しますか？": "Automatically accept the copyright agreement?",
+  "同意画面のバイパスは自己責任です。アカウント凍結のリスクがあります。この設定はUnityの再起動後も、オフにするまでこのプロジェクトに保存されます。下記アカウントで UploadPrivateVRChatAvatar を実行すると、毎回の確認なしに著作権への同意をVRChatに送信し、アップロードします。対象すべてのアップロード権限を持ち、第三者の権利を侵害しない場合のみ有効にしてください。": "Bypass the consent screen at your own risk. Your account could be suspended. This project remembers your approval across Unity restarts until you turn it off. Each UploadPrivateVRChatAvatar call with the account below will submit the copyright agreement to VRChat and upload without asking again. Enable this only if you hold the necessary rights for all uploads and will not infringe any third-party rights.",
+  "同意して有効化": "Agree and enable",
+  "非公開テスト用の著作権確認に自動同意（再起動後も有効）": "Auto-accept copyright for private tests (persists after restart)",
+  "VRChatアバターの非公開アップロードを許可": "Allow private VRChat avatar uploads",
   "公開するツールのリスク上限": "Max risk of exposed tools"
 }

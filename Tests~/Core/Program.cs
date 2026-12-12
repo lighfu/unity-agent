@@ -1,4 +1,5 @@
 using System;
+using AjisaiFlow.UnityAgent.Editor.Tools;
 using System.Collections.Generic;
 using AjisaiFlow.UnityAgent.Editor;
 using AjisaiFlow.UnityAgent.Editor.MCP;
@@ -17,6 +18,7 @@ internal static class Program
             TestEditorWindowStateClassify();
             TestEditorWindowStateHints();
             TestPumpVerdict();
+            TestPrivateAvatarUpload();
             Console.WriteLine("Core tests passed.");
             return 0;
         }
@@ -222,6 +224,29 @@ internal static class Program
         Assert(PumpVerdict.RequestText(5, 5) == "requested 5s", "equal request: " + PumpVerdict.RequestText(5, 5));
         Assert(PumpVerdict.RequestText(120, 45) == "requested 120s, capped at 45s", "capped: " + PumpVerdict.RequestText(120, 45));
         Assert(PumpVerdict.RequestText(0, 1) == "requested 0s, raised to the 1s minimum", "raised: " + PumpVerdict.RequestText(0, 1));
+    }
+
+    private static void TestPrivateAvatarUpload()
+    {
+        const string id = "avtr_test";
+        Assert(PrivateAvatarUpload.CheckTarget(false, "", "") != null, "disabled create");
+        Assert(PrivateAvatarUpload.CheckTarget(false, id, id) != null, "disabled update");
+        Assert(PrivateAvatarUpload.CheckTarget(true, "", "") == null, "create");
+        Assert(PrivateAvatarUpload.CheckTarget(true, id, id) == null, "update");
+        Assert(PrivateAvatarUpload.CheckTarget(true, "", id) != null, "implicit overwrite");
+        Assert(PrivateAvatarUpload.CheckTarget(true, id, "") != null, "missing target");
+        Assert(PrivateAvatarUpload.CheckTarget(true, id, "avtr_other") != null, "wrong target");
+        Assert(PrivateAvatarUpload.CheckRemote(id, id, "private", "me", "me") == null, "owned private");
+        Assert(PrivateAvatarUpload.CheckRemote(id, id, "private", "other", "me") != null, "wrong owner");
+        Assert(PrivateAvatarUpload.CheckRemote(id, id, "private", null, null) != null, "unknown owner");
+        Assert(PrivateAvatarUpload.CheckRemote(id, "avtr_other", "private", "me", "me") != null, "remote mismatch");
+        foreach (var status in new[] { "public", "", null, "unknown" })
+            Assert(PrivateAvatarUpload.CheckRemote(id, id, status, "me", "me") != null, "non-private");
+        Assert(PrivateAvatarUpload.MatchesConsent("me", "me", "a", "a", "a"), "matching consent");
+        Assert(!PrivateAvatarUpload.MatchesConsent("", "me", "", "a", "a"), "no consent");
+        Assert(!PrivateAvatarUpload.MatchesConsent("me", "other", "a", "a", "a"), "account changed");
+        Assert(!PrivateAvatarUpload.MatchesConsent("me", "me", "a", "b", "b"), "agreement changed");
+        Assert(!PrivateAvatarUpload.MatchesConsent("me", "me", "a", "a", "b"), "different dialog");
     }
 
     private static void Assert(bool condition, string message)

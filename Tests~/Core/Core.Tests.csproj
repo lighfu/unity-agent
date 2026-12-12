@@ -10,6 +10,7 @@
 
   <ItemGroup>
     <Compile Include="Program.cs" />
+    <Compile Include="../../Editor/Tools/PrivateAvatarUpload.cs" Link="PrivateAvatarUpload.cs" />
     <Compile Include="..\..\Editor\MCP\SimpleJson.cs" Link="SimpleJson.cs" />
     <Compile Include="..\..\Editor\Core\XmlToolCallParser.cs" Link="XmlToolCallParser.cs" />
     <Compile Include="..\..\Editor\MCP\EditorWindowState.cs" Link="EditorWindowState.cs" />
