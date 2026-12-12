@@ -6,6 +6,16 @@
 
 ## [Unreleased]
 
+## [0.18.1] - 2026-12-13
+
+### Added
+
+- Animator As Code（AAC）を導入していない環境でも、Animator Controller を JSON で読み取り、検証・作成・部分編集できるようになりました。変更前の差分を確認でき、部分編集後は同じセッション内でスナップショットから復元できます。詳細は [Animator Graph API](docs/animator-graph.md) を参照してください。
+
+### Compatibility
+
+- 0.18.0 で修正した Modular Avatar のトグル登録、子から作成するサブメニューの参照、デフォルトの Parameter 名の処理を含みます（#62、#63、#64）。
+
 ## [0.18.0] - 2026-12-13
 
 ### Added
