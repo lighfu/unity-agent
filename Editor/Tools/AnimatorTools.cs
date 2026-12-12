@@ -166,31 +166,15 @@ namespace AjisaiFlow.UnityAgent.Editor.Tools
                 default: return $"Error: Unknown parameter type '{type}'. Valid: bool, int, float, trigger.";
             }
 
-            Undo.RecordObject(controller, "Add Animator Parameter");
-            controller.AddParameter(name, paramType);
-
-            // Set default value if provided
+            var parameter = new AnimatorControllerParameter { name = name, type = paramType };
             if (!string.IsNullOrEmpty(defaultValue))
             {
-                var parameters = controller.parameters;
-                var param = parameters.Last();
-                switch (paramType)
-                {
-                    case AnimatorControllerParameterType.Bool:
-                        param.defaultBool = ToolUtility.ParseBool(defaultValue);
-                        break;
-                    case AnimatorControllerParameterType.Int:
-                        if (int.TryParse(defaultValue, out int intVal))
-                            param.defaultInt = intVal;
-                        break;
-                    case AnimatorControllerParameterType.Float:
-                        if (float.TryParse(defaultValue, out float floatVal))
-                            param.defaultFloat = floatVal;
-                        break;
-                }
-                controller.parameters = parameters;
+                string error = ApplyParameterDefault(parameter, defaultValue);
+                if (error != null) return error;
             }
 
+            Undo.RecordObject(controller, "Add Animator Parameter");
+            controller.AddParameter(parameter);
             EditorUtility.SetDirty(controller);
             return $"Success: Added parameter '{name}' ({type}) to controller.";
         }
@@ -583,32 +567,16 @@ The result reports the new layer's index and its actual weight. The layer name m
                 return $"Error: Parameter '{parameterName}' not found.";
 
             var p = parameters[idx];
-            string oldVal;
-            switch (p.type)
+            if (p.type == AnimatorControllerParameterType.Trigger)
+                return "Info: Trigger parameters do not have default values; nothing to set.";
+            string oldVal = p.type switch
             {
-                case AnimatorControllerParameterType.Bool:
-                    oldVal = p.defaultBool.ToString();
-                    if (!ToolUtility.TryParseBool(defaultValue, out bool boolDefault))
-                        return $"Error: Bool default must be true/false/0/1/yes/no/on/off/enabled/disabled. Got '{defaultValue}'.";
-                    p.defaultBool = boolDefault;
-                    break;
-                case AnimatorControllerParameterType.Int:
-                    oldVal = p.defaultInt.ToString();
-                    if (!int.TryParse(defaultValue, out int iVal))
-                        return $"Error: '{defaultValue}' is not a valid integer.";
-                    p.defaultInt = iVal;
-                    break;
-                case AnimatorControllerParameterType.Float:
-                    oldVal = p.defaultFloat.ToString("F3");
-                    if (!float.TryParse(defaultValue, out float fVal))
-                        return $"Error: '{defaultValue}' is not a valid float.";
-                    p.defaultFloat = fVal;
-                    break;
-                case AnimatorControllerParameterType.Trigger:
-                    return "Info: Trigger parameters do not have default values; nothing to set.";
-                default:
-                    return $"Error: Unknown parameter type {p.type}.";
-            }
+                AnimatorControllerParameterType.Bool => p.defaultBool.ToString(),
+                AnimatorControllerParameterType.Int => p.defaultInt.ToString(),
+                _ => p.defaultFloat.ToString("F3")
+            };
+            string error = ApplyParameterDefault(p, defaultValue);
+            if (error != null) return error;
 
             Undo.RecordObject(controller, "Set Animator Parameter Default");
             controller.parameters = parameters;
@@ -794,6 +762,33 @@ The result reports the new layer's index and its actual weight. The layer name m
         private static bool TryParseFiniteFloat(string input, out float value) =>
             float.TryParse(input, NumberStyles.Float, CultureInfo.InvariantCulture, out value)
             && !float.IsNaN(value) && !float.IsInfinity(value);
+
+        private static string ApplyParameterDefault(AnimatorControllerParameter p, string defaultValue)
+        {
+            switch (p.type)
+            {
+                case AnimatorControllerParameterType.Bool:
+                    if (!ToolUtility.TryParseBool(defaultValue, out bool boolDefault))
+                        return $"Error: Bool default must be true/false/0/1/yes/no/on/off/enabled/disabled. Got '{defaultValue}'.";
+                    p.defaultBool = boolDefault;
+                    break;
+                case AnimatorControllerParameterType.Int:
+                    if (!int.TryParse(defaultValue, NumberStyles.Integer, CultureInfo.InvariantCulture, out int iVal))
+                        return $"Error: '{defaultValue}' is not a valid integer.";
+                    p.defaultInt = iVal;
+                    break;
+                case AnimatorControllerParameterType.Float:
+                    if (!TryParseFiniteFloat(defaultValue, out float fVal))
+                        return $"Error: '{defaultValue}' is not a valid float.";
+                    p.defaultFloat = fVal;
+                    break;
+                case AnimatorControllerParameterType.Trigger:
+                    return "Error: Trigger parameters do not have default values.";
+                default:
+                    return $"Error: Unknown parameter type {p.type}.";
+            }
+            return null;
+        }
 
         private static string ParseConditions(string conditions, AnimatorController controller, out List<AnimatorCondition> result)
         {
