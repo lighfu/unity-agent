@@ -290,7 +290,7 @@ namespace AjisaiFlow.UnityAgent.Editor.MCP
         /// gameObjectName, windowTitle for titleContains, ...) is read as the tool's target parameter
         /// (#36); <paramref name="aliasNotice"/> then carries the "Info: ..." lines, also on error.
         /// </summary>
-        static string BindArguments(MethodInfo method, JNode args, out object[] typedArgs, out string aliasNotice)
+        internal static string BindArguments(MethodInfo method, JNode args, out object[] typedArgs, out string aliasNotice)
         {
             var parameters = method.GetParameters();
             typedArgs = new object[parameters.Length];
@@ -335,9 +335,7 @@ namespace AjisaiFlow.UnityAgent.Editor.MCP
                     return $"Cannot convert argument '{p.Name}' to {p.ParameterType.Name}: {ex.Message}";
                 }
 
-                // 必須 string が空の場合は拒否 (既存の UnityAgentCore と同じ挙動)
-                if (!p.HasDefaultValue && p.ParameterType == typeof(string)
-                    && converted is string sv && string.IsNullOrWhiteSpace(sv))
+                if (converted is string sv && AllowEmptyStringAttribute.RejectsValue(p, sv))
                 {
                     return $"Required parameter '{p.Name}' cannot be empty.";
                 }

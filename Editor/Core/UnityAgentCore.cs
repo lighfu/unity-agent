@@ -1221,11 +1221,8 @@ namespace AjisaiFlow.UnityAgent.Editor
                                     results.Add(GenerateUsageError(method, $"Error: Missing REQUIRED argument '{parameterInfos[i].Name}'. This parameter must be provided."));
                                     goto NextMatch;
                                 }
-                                // Reject empty/whitespace-only strings for required string parameters
-                                if (!parameterInfos[i].HasDefaultValue
-                                    && parameterInfos[i].ParameterType == typeof(string)
-                                    && typedArgs[i] is string strVal
-                                    && string.IsNullOrWhiteSpace(strVal))
+                                if (typedArgs[i] is string strVal
+                                    && AllowEmptyStringAttribute.RejectsValue(parameterInfos[i], strVal))
                                 {
                                     results.Add(GenerateUsageError(method, $"Error: REQUIRED parameter '{parameterInfos[i].Name}' cannot be empty. Provide a valid value."));
                                     goto NextMatch;
