@@ -12,13 +12,14 @@ namespace AjisaiFlow.UnityAgent.Editor.Tests
     {
         private string path;
         private GameObject avatar;
-        private ScriptableObject parameters;
+        private ScriptableObject parameters, menu;
 
         [TearDown]
         public void Cleanup()
         {
             UnityEngine.Object.DestroyImmediate(avatar);
             UnityEngine.Object.DestroyImmediate(parameters);
+            UnityEngine.Object.DestroyImmediate(menu);
             if (path != null) AssetDatabase.DeleteAsset(path);
             path = null;
         }
@@ -80,7 +81,9 @@ namespace AjisaiFlow.UnityAgent.Editor.Tests
             avatar = new GameObject(Guid.NewGuid().ToString());
             var descriptor = new SerializedObject(avatar.AddComponent(type));
             parameters = ScriptableObject.CreateInstance(VRChatTools.FindVrcType(VRChatTools.VrcExpressionParametersTypeName));
+            menu = ScriptableObject.CreateInstance(VRChatTools.FindVrcType(VRChatTools.VrcExpressionsMenuTypeName));
             descriptor.FindProperty("expressionParameters").objectReferenceValue = parameters;
+            descriptor.FindProperty("expressionsMenu").objectReferenceValue = menu;
             descriptor.ApplyModifiedProperties();
             var so = new SerializedObject(parameters);
             var items = so.FindProperty("parameters");
@@ -121,6 +124,12 @@ namespace AjisaiFlow.UnityAgent.Editor.Tests
             }
             else CheckCost(17);
             StringAssert.Contains("cost=0bit", VRChatTools.AddVRCExpressionParameter(avatar.name, "Local", "Int", synced: false));
+            string Toggle(string name) => VRChatTools.AddVRCExpressionsMenuToggle(avatar.name, name, name);
+            StringAssert.DoesNotContain("Warning", Toggle("Bool"));
+            var added = Toggle("Missing");
+            StringAssert.StartsWith("Success:", added);
+            StringAssert.Contains("Warning: Parameter 'Missing'", added);
+            Assert.AreEqual(2, new SerializedObject(menu).FindProperty("controls").arraySize);
         }
     }
 }
