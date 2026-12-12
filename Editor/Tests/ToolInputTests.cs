@@ -28,12 +28,25 @@ namespace AjisaiFlow.UnityAgent.Editor.Tests
         {
             path = AssetDatabase.GenerateUniqueAssetPath("Assets/ToolInput.controller");
             var controller = AnimatorController.CreateAnimatorControllerAtPath(path);
+            AnimatorTools.AddAnimatorParameter(path, "Speed", "Float", "0.35");
+            AnimatorTools.AddAnimatorParameter(path, "Go", "Trigger");
+
             var machine = controller.layers[0].stateMachine;
             var a = machine.AddState("A");
             machine.AddState("B");
+            foreach (var from in new[] { "A", "Entry", "Any" })
+                StringAssert.Contains("Speed>oops", AnimatorTools.AddAnimatorTransition(path, from, "B", "Go;Speed>oops"));
+            Assert.IsEmpty(machine.anyStateTransitions);
+            Assert.IsEmpty(machine.entryTransitions);
+            Assert.IsEmpty(a.transitions);
             AnimatorTools.AddAnimatorTransition(path, "A", "B");
             Assert.IsTrue(a.transitions[0].hasExitTime);
             Assert.AreEqual(0.75f, a.transitions[0].exitTime);
+            AnimatorTools.AddAnimatorTransition(path, "A", "B", "Go;Speed>0.5");
+            var t = a.transitions[1];
+            Assert.IsFalse(t.hasExitTime);
+            Assert.AreEqual("Go", t.conditions[0].parameter);
+            Assert.AreEqual(0.5f, t.conditions[1].threshold);
         }
 
         [TestCase(typeof(AnimationClipTools), "SetAnimationCurve", "bonePath")]

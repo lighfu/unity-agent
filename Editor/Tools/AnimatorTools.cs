@@ -3,7 +3,9 @@ using UnityEditor;
 using UnityEditor.Animations;
 using System;
 using System.Linq;
+using System.Globalization;
 using System.Text;
+using System.Text.RegularExpressions;
 using System.Collections.Generic;
 
 using AjisaiFlow.UnityAgent.SDK;
@@ -242,6 +244,9 @@ namespace AjisaiFlow.UnityAgent.Editor.Tools
             if (destStateWrapper.state == null)
                 return $"Error: Destination state '{toState}' not found in layer[{layerIndex}].";
 
+            string error = ParseConditions(conditions, controller, out var parsedConditions);
+            if (error != null) return error;
+
             Undo.RecordObject(sm, "Add Animator Transition");
 
             AnimatorStateTransition transition;
@@ -253,13 +258,7 @@ namespace AjisaiFlow.UnityAgent.Editor.Tools
             else if (fromState.Equals("Entry", StringComparison.OrdinalIgnoreCase))
             {
                 var entryTransition = sm.AddEntryTransition(destStateWrapper.state);
-                // Entry transitions have conditions but no full AnimatorStateTransition properties
-                if (!string.IsNullOrEmpty(conditions))
-                {
-                    var parsedConditions = ParseConditions(conditions, controller);
-                    foreach (var c in parsedConditions)
-                        entryTransition.AddCondition(c.mode, c.threshold, c.parameter);
-                }
+                entryTransition.conditions = parsedConditions.ToArray();
                 EditorUtility.SetDirty(controller);
                 return $"Success: Added Entry -> '{toState}' transition in layer[{layerIndex}].";
             }
@@ -273,13 +272,10 @@ namespace AjisaiFlow.UnityAgent.Editor.Tools
                 transition = srcStateWrapper.state.AddTransition(destStateWrapper.state);
             }
 
-            // Apply conditions
-            if (!string.IsNullOrEmpty(conditions))
+            if (parsedConditions.Count > 0)
             {
                 transition.hasExitTime = false;
-                var parsedConditions = ParseConditions(conditions, controller);
-                foreach (var c in parsedConditions)
-                    transition.AddCondition(c.mode, c.threshold, c.parameter);
+                transition.conditions = parsedConditions.ToArray();
             }
             else if (!fromState.Equals("Any", StringComparison.OrdinalIgnoreCase))
             {
@@ -795,104 +791,50 @@ The result reports the new layer's index and its actual weight. The layer name m
             }));
         }
 
-        private struct ParsedCondition
-        {
-            public AnimatorConditionMode mode;
-            public float threshold;
-            public string parameter;
-        }
+        private static bool TryParseFiniteFloat(string input, out float value) =>
+            float.TryParse(input, NumberStyles.Float, CultureInfo.InvariantCulture, out value)
+            && !float.IsNaN(value) && !float.IsInfinity(value);
 
-        private static List<ParsedCondition> ParseConditions(string conditions, AnimatorController controller)
+        private static string ParseConditions(string conditions, AnimatorController controller, out List<AnimatorCondition> result)
         {
-            var result = new List<ParsedCondition>();
-            var parts = conditions.Split(';');
-
-            foreach (var part in parts)
+            result = new List<AnimatorCondition>();
+            if (string.IsNullOrWhiteSpace(conditions)) return null;
+            var parameters = controller.parameters;
+            foreach (string part in conditions.Split(';'))
             {
-                string p = part.Trim();
-                if (string.IsNullOrEmpty(p)) continue;
+                string text = part.Trim();
+                if (text.Length == 0) continue;
+                if (parameters.Any(p => p.name == text && p.type == AnimatorControllerParameterType.Trigger))
+                {
+                    result.Add(new AnimatorCondition { parameter = text, mode = AnimatorConditionMode.If });
+                    continue;
+                }
 
-                var cond = new ParsedCondition();
-
-                // Try operators in order of specificity
-                if (TryParseCondition(p, "!=", out cond.parameter, out float val1))
+                var match = Regex.Match(text, @"^([^<>=]+?)(!=|==|>=|<=|>|<|=)(.+)$");
+                string name = match.Groups[1].Value.Trim();
+                string op = match.Groups[2].Value;
+                string value = match.Groups[3].Value;
+                var condition = new AnimatorCondition { parameter = name };
+                if (op == "=" && ToolUtility.TryParseBool(value, out bool flag))
+                    condition.mode = flag ? AnimatorConditionMode.If : AnimatorConditionMode.IfNot;
+                else if (op != "=" && TryParseFiniteFloat(value, out float number))
                 {
-                    cond.mode = AnimatorConditionMode.NotEqual;
-                    cond.threshold = val1;
-                }
-                else if (TryParseCondition(p, "==", out cond.parameter, out float val2))
-                {
-                    cond.mode = AnimatorConditionMode.Equals;
-                    cond.threshold = val2;
-                }
-                else if (TryParseCondition(p, ">=", out cond.parameter, out float val3))
-                {
-                    // Approximate >= with >
-                    cond.mode = AnimatorConditionMode.Greater;
-                    cond.threshold = val3 - 0.001f;
-                }
-                else if (TryParseCondition(p, "<=", out cond.parameter, out float val4))
-                {
-                    // Approximate <= with <
-                    cond.mode = AnimatorConditionMode.Less;
-                    cond.threshold = val4 + 0.001f;
-                }
-                else if (TryParseCondition(p, ">", out cond.parameter, out float val5))
-                {
-                    cond.mode = AnimatorConditionMode.Greater;
-                    cond.threshold = val5;
-                }
-                else if (TryParseCondition(p, "<", out cond.parameter, out float val6))
-                {
-                    cond.mode = AnimatorConditionMode.Less;
-                    cond.threshold = val6;
-                }
-                else if (TryParseBoolCondition(p, out cond.parameter, out bool boolVal))
-                {
-                    cond.mode = boolVal ? AnimatorConditionMode.If : AnimatorConditionMode.IfNot;
-                    cond.threshold = 0;
+                    condition.mode = op switch
+                    {
+                        "!=" => AnimatorConditionMode.NotEqual,
+                        "==" => AnimatorConditionMode.Equals,
+                        ">" or ">=" => AnimatorConditionMode.Greater,
+                        _ => AnimatorConditionMode.Less
+                    };
+                    // Unity only provides strict inequalities.
+                    condition.threshold = op == ">=" ? number - 0.001f : op == "<=" ? number + 0.001f : number;
                 }
                 else
-                {
-                    // Assume it's a trigger name
-                    cond.parameter = p;
-                    cond.mode = AnimatorConditionMode.If;
-                    cond.threshold = 0;
-                }
+                    return $"Error: Cannot parse condition '{text}'. Expected a comparison or an existing Trigger name.";
 
-                result.Add(cond);
+                result.Add(condition);
             }
-
-            return result;
-        }
-
-        private static bool TryParseCondition(string input, string op, out string paramName, out float value)
-        {
-            int idx = input.IndexOf(op);
-            if (idx > 0)
-            {
-                paramName = input.Substring(0, idx).Trim();
-                string valStr = input.Substring(idx + op.Length).Trim();
-                if (float.TryParse(valStr, out value))
-                    return true;
-            }
-            paramName = "";
-            value = 0;
-            return false;
-        }
-
-        private static bool TryParseBoolCondition(string input, out string paramName, out bool value)
-        {
-            int idx = input.IndexOf('=');
-            if (idx > 0)
-            {
-                paramName = input.Substring(0, idx).Trim();
-                if (ToolUtility.TryParseBool(input.Substring(idx + 1), out value))
-                    return true;
-            }
-            paramName = "";
-            value = false;
-            return false;
+            return result.Count == 0 ? $"Error: Cannot parse conditions '{conditions}'." : null;
         }
     }
 }
