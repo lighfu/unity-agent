@@ -73,11 +73,13 @@ namespace AjisaiFlow.UnityAgent.Editor.MCP
 
         // ─── Parse ───
 
-        public static JNode Parse(string json)
+        public static JNode Parse(string json) => Parse(json, false);
+
+        internal static JNode Parse(string json, bool rejectDuplicateKeys)
         {
             if (string.IsNullOrEmpty(json)) return NullNode;
             int pos = 0;
-            var result = ParseValue(json, ref pos, 0);
+            var result = ParseValue(json, ref pos, 0, rejectDuplicateKeys);
             if (result == null)
                 return NullNode;
 
@@ -85,7 +87,7 @@ namespace AjisaiFlow.UnityAgent.Editor.MCP
             return pos == json.Length ? result : NullNode;
         }
 
-        static JNode ParseValue(string s, ref int i, int depth)
+        static JNode ParseValue(string s, ref int i, int depth, bool rejectDuplicateKeys)
         {
             SkipWs(s, ref i);
             if (i >= s.Length) return NullNode;
@@ -94,12 +96,12 @@ namespace AjisaiFlow.UnityAgent.Editor.MCP
             if (c == '{')
             {
                 if (depth >= MaxParseDepth) return null;
-                return ParseObject(s, ref i, depth + 1);
+                return ParseObject(s, ref i, depth + 1, rejectDuplicateKeys);
             }
             if (c == '[')
             {
                 if (depth >= MaxParseDepth) return null;
-                return ParseArray(s, ref i, depth + 1);
+                return ParseArray(s, ref i, depth + 1, rejectDuplicateKeys);
             }
             if (c == 't' && MatchKeyword(s, ref i, "true")) return Bool(true);
             if (c == 'f' && MatchKeyword(s, ref i, "false")) return Bool(false);
@@ -201,7 +203,7 @@ namespace AjisaiFlow.UnityAgent.Editor.MCP
             return null;
         }
 
-        static JNode ParseObject(string s, ref int i, int depth)
+        static JNode ParseObject(string s, ref int i, int depth, bool rejectDuplicateKeys)
         {
             i++; // skip {
             var dict = new Dictionary<string, JNode>();
@@ -220,9 +222,10 @@ namespace AjisaiFlow.UnityAgent.Editor.MCP
                 if (i >= s.Length || s[i] != ':')
                     return null;
                 i++;
-                var val = ParseValue(s, ref i, depth);
+                var val = ParseValue(s, ref i, depth, rejectDuplicateKeys);
                 if (val == null)
                     return null;
+                if (rejectDuplicateKeys && dict.ContainsKey(key)) return null;
                 dict[key] = val;
                 SkipWs(s, ref i);
                 if (i < s.Length && s[i] == ',') { i++; continue; }
@@ -234,7 +237,7 @@ namespace AjisaiFlow.UnityAgent.Editor.MCP
                 : null;
         }
 
-        static JNode ParseArray(string s, ref int i, int depth)
+        static JNode ParseArray(string s, ref int i, int depth, bool rejectDuplicateKeys)
         {
             i++; // skip [
             var list = new List<JNode>();
@@ -243,7 +246,7 @@ namespace AjisaiFlow.UnityAgent.Editor.MCP
 
             while (i < s.Length)
             {
-                var value = ParseValue(s, ref i, depth);
+                var value = ParseValue(s, ref i, depth, rejectDuplicateKeys);
                 if (value == null)
                     return null;
                 list.Add(value);
