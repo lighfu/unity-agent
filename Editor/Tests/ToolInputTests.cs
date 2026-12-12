@@ -1,4 +1,5 @@
 using System;
+using AjisaiFlow.UnityAgent.Editor.MCP;
 using AjisaiFlow.UnityAgent.Editor.Tools;
 using NUnit.Framework;
 using UnityEditor;
@@ -16,6 +17,25 @@ namespace AjisaiFlow.UnityAgent.Editor.Tests
         {
             UnityEngine.Object.DestroyImmediate(avatar);
             UnityEngine.Object.DestroyImmediate(parameters);
+        }
+
+        [TestCase(typeof(AnimationClipTools), "SetAnimationCurve", "bonePath")]
+        [TestCase(typeof(AnimationClipTools), "RemoveAnimationCurve", "bonePath")]
+        [TestCase(typeof(PhysBoneTools), "SetVRCPhysBoneExclusions", "exclusionNames")]
+        public void RequiredEmptyStrings(Type type, string tool, string key)
+        {
+            var method = type.GetMethod(tool);
+            var args = JNode.Obj();
+            foreach (var p in method.GetParameters())
+                if (p.Name != key) args.AsObject[p.Name] = JNode.Str("x");
+            string Bind() => Invoker.BindArguments(method, args, out _, out _);
+            StringAssert.Contains(key, Bind());
+            args.AsObject[key] = JNode.Str(" ");
+            StringAssert.Contains(key, Bind());
+            args.AsObject[key] = JNode.Str("");
+            Assert.IsNull(Bind());
+            args.AsObject[method.GetParameters()[0].Name] = JNode.Str("");
+            StringAssert.Contains("cannot be empty", Bind());
         }
 
         [Test]

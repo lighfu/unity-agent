@@ -9,6 +9,7 @@
   <ItemGroup>
     <Compile Include="../../SDK/AgentToolAttribute.cs" Link="AgentToolAttribute.cs" />
     <Compile Include="../../Editor/ToolInfra/ToolRegistry.cs" Link="ToolRegistry.cs" />
+    <Compile Include="../../Editor/ToolInfra/AllowEmptyStringAttribute.cs" Link="AllowEmptyStringAttribute.cs" />
     <Compile Include="../../Editor/ToolInfra/TargetArgumentAliases.cs" Link="TargetArgumentAliases.cs" />
     <Compile Include="../../Editor/MCP/SimpleJson.cs" Link="SimpleJson.cs" />
     <Compile Include="../../Editor/MCP/MCPToolFailure.cs" Link="MCPToolFailure.cs" />
