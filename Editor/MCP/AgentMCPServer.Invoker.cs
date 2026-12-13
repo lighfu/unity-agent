@@ -139,6 +139,7 @@ namespace AjisaiFlow.UnityAgent.Editor.MCP
                 // ルーチン呼び出し単位は Debug。WAITING_USER_CHOICE や FAIL は上位レベルで残る。
                 AgentLogger.Debug(LogTag.MCP,
                     $"invoke START tool={method.Name} risk={info.resolvedRisk} external={info.isExternal} params={method.GetParameters().Length} argsBytes={argsJson.Length} args={Truncate(argsJson, 400)}");
+                AgentLogger.Info(LogTag.MCP, $"Executing: {method.Name}");
                 rawResult = method.Invoke(null, typedArgs);
             }
             catch (TargetInvocationException tex)
@@ -647,6 +648,7 @@ namespace AjisaiFlow.UnityAgent.Editor.MCP
                     return true;
                 }
                 var sw = Stopwatch.StartNew();
+                AgentLogger.Info(LogTag.MCP, $"Executing: {call.ToolName}");
                 string res = Handlers.ImplSearchTool(query, limit, offset);
                 sw.Stop();
                 AgentLogger.Debug(LogTag.MCP, $"meta SearchUnityTool query=\"{Truncate(query, 80)}\" limit={limit} textBytes={res.Length} elapsed={sw.ElapsedMilliseconds}ms");
@@ -664,6 +666,7 @@ namespace AjisaiFlow.UnityAgent.Editor.MCP
                 }
                 string name = (nameKey != null ? call.Arguments[nameKey].AsString : null) ?? "";
                 var sw = Stopwatch.StartNew();
+                AgentLogger.Info(LogTag.MCP, $"Executing: {call.ToolName}");
                 string res = Handlers.ImplDescribeTool(name);
                 sw.Stop();
                 AgentLogger.Debug(LogTag.MCP, $"meta DescribeUnityTool name={name} textBytes={res.Length} elapsed={sw.ElapsedMilliseconds}ms");

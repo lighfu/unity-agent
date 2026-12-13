@@ -40,6 +40,8 @@ namespace AjisaiFlow.UnityAgent.Editor
         private const string EnabledExternalToolsKey = "UnityAgent_EnabledExternalTools";
         private const string UILanguageKey = "UnityAgent_UILanguage";
         private const string DiscordLoggingEnabledKey = "UnityAgent_DiscordLoggingEnabled";
+        private const string ConsoleInfoKey = "UnityAgent_ConsoleInfo";
+        private const string ConsoleDebugKey = "UnityAgent_ConsoleDebug";
         private const string DebugModeKey = "UnityAgent_DebugMode";
         private const string AllowRemoteInsecureHttpKey = "UnityAgent_AllowRemoteInsecureHttp";
         private const string ThemeModeKey = "UnityAgent_ThemeMode";
@@ -265,10 +267,47 @@ namespace AjisaiFlow.UnityAgent.Editor
             }
         }
 
+        // MCP worker threads must not initialize or read the settings dictionary while logging.
+        private static volatile bool _consoleInfo;
+        private static volatile bool _consoleDebug;
+        private static volatile bool _debugMode;
+
+        [InitializeOnLoadMethod]
+        private static void LoadLoggingSettings()
+        {
+            _consoleInfo = SettingsStore.GetBool(ConsoleInfoKey);
+            _consoleDebug = SettingsStore.GetBool(ConsoleDebugKey);
+            _debugMode = SettingsStore.GetBool(DebugModeKey);
+        }
+
+        public static bool ConsoleInfo
+        {
+            get => _consoleInfo;
+            set
+            {
+                SettingsStore.SetBool(ConsoleInfoKey, value);
+                _consoleInfo = value;
+            }
+        }
+
+        public static bool ConsoleDebug
+        {
+            get => _consoleDebug;
+            set
+            {
+                SettingsStore.SetBool(ConsoleDebugKey, value);
+                _consoleDebug = value;
+            }
+        }
+
         public static bool DebugMode
         {
-            get => SettingsStore.GetBool(DebugModeKey, false);
-            set => SettingsStore.SetBool(DebugModeKey, value);
+            get => _debugMode;
+            set
+            {
+                SettingsStore.SetBool(DebugModeKey, value);
+                _debugMode = value;
+            }
         }
 
         /// <summary>

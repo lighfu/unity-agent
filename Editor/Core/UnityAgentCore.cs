@@ -1310,6 +1310,7 @@ namespace AjisaiFlow.UnityAgent.Editor
                         try
                         {
                             groupBefore = Undo.GetCurrentGroup();
+                            AgentLogger.Info(LogTag.Tool, $"Executing: {method.Name}");
                             rawResult = method.Invoke(null, typedArgs);
                             invokeOk = true;
                         }
@@ -1398,6 +1399,7 @@ namespace AjisaiFlow.UnityAgent.Editor
                     else if (BuiltinMCPToolNames.Contains(methodName))
                     {
                         // Built-in MCP resource/prompt tools
+                        AgentLogger.Info(LogTag.Tool, $"Executing: {methodName}");
                         onStatus?.Invoke($"Executing: {methodName}");
                         string mcpBuiltinResult = null;
                         string mcpBuiltinError = null;
@@ -1527,6 +1529,7 @@ namespace AjisaiFlow.UnityAgent.Editor
                             string mcpResultText = null;
                             string mcpError = null;
 
+                            AgentLogger.Info(LogTag.Tool, $"Executing: {mcpClient.ServerName}/{methodName}");
                             yield return mcpClient.CallTool(methodName, jsonArgs,
                                 r => mcpResultText = r,
                                 e => mcpError = e);

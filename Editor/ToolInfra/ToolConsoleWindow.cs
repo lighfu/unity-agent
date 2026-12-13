@@ -633,6 +633,7 @@ namespace AjisaiFlow.UnityAgent.Editor
                 Undo.IncrementCurrentGroup();
                 Undo.SetCurrentGroupName($"ToolConsole: {tool.name}");
 
+                AgentLogger.Info(LogTag.Tool, $"Executing: {tool.method.Name}");
                 object rawResult = tool.method.Invoke(null, args);
 
                 if (rawResult is IEnumerator enumerator)
