@@ -2786,6 +2786,20 @@ Add colliders to prevent penetration through the body:
 ```
 Check ranks for PhysBones, PB Transforms, PB Colliders, and PB Collision Checks.
 
+## Live grab tests (Unity Play Mode, VRChat SDK)
+
+Use a stationary avatar with an initialized, grabbable PhysBone. Pass the component object's
+unique name or hierarchy path as goName. componentIndex starts at 0. boneIndex defaults to
+the deepest simulated segment. Keep only one grab or test active.
+
+- Manual: GrabVRCPhysBone(goName), then MoveVRCPhysBoneGrab(x, y, z) in world meters
+  relative to the initial tip. Allow frames for the SDK to respond. Always ReleaseVRCPhysBone().
+- Automatic: TestVRCPhysBone(goName) pulls 5 cm along world X for 0.5 s, releases and observes
+  for 2 s. Poll TestVRCPhysBone(action=""status"") until complete or use action=""cancel"".
+  Swing is peak-to-peak along the pull. Settling requires staying within 2 mm of the starting
+  world position through the end for at least 0.1 s. Avatar motion affects these readings.
+  If the SDK refuses the grab, report it and leave permissions unchanged.
+
 ## Template Inference Rules from Bone Names
 
 | Keyword in Bone Name | Template |
