@@ -2070,6 +2070,7 @@ namespace AjisaiFlow.UnityAgent.Editor
                 OnDebugLog = debugLog =>
                 {
                     _fullLog.AppendLine(debugLog);
+                    AgentLogger.WriteConsoleDebug(LogTag.Core, debugLog);
                     if (AgentSettings.DebugMode)
                     {
                         if (_currentDebugTarget != null)

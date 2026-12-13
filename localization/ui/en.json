@@ -1,4 +1,8 @@
 ﻿{
+  "Unity Console へのログ出力": "Unity Console logging",
+  "警告とエラーは常に出力します。デバッグログには会話内容やツールの引数が含まれることがあります。": "Warnings and errors are always logged. Debug logs may include chat content and tool arguments.",
+  "ツール呼び出しなどの通常ログ": "Info logs, including tool calls",
+  "デバッグログ（チャットのデバッグモードとは独立）": "Debug logs (independent of chat debug mode)",
   "公開ポート (MCP)": "Public port (MCP)",
   "内部ポート (Unity)": "Internal port (Unity)",
   "自動設定に戻す": "Restore automatic ports",

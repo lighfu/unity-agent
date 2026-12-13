@@ -372,6 +372,18 @@ namespace AjisaiFlow.UnityAgent.Editor
 
             AddDivider(parent);
 
+            AddSectionLabel(parent, M("Unity Console へのログ出力"),
+                M("警告とエラーは常に出力します。デバッグログには会話内容やツールの引数が含まれることがあります。"));
+
+            AddSwitchRow(parent, AgentSettings.ConsoleInfo,
+                _ => M("ツール呼び出しなどの通常ログ"),
+                newVal => { AgentSettings.ConsoleInfo = newVal; return newVal; });
+            AddSwitchRow(parent, AgentSettings.ConsoleDebug,
+                _ => M("デバッグログ（チャットのデバッグモードとは独立）"),
+                newVal => { AgentSettings.ConsoleDebug = newVal; return newVal; });
+
+            AddDivider(parent);
+
             // ── Debug mode ──
             AddSectionLabel(parent, M("デバッグモード"),
                 M("有効にするとチャットUI上でAPIリクエスト/レスポンスの詳細を折りたたみセクションとして表示します。"));
