@@ -133,7 +133,7 @@ namespace AjisaiFlow.UnityAgent.Editor
             get { UnityEditor.EditorApplication.AssertMainThread(); return _internalPort; }
             set { UnityEditor.EditorApplication.AssertMainThread(); _internalPort = value; }
         }
-        public static int MCPBridgePublicPort => MCPBridgeInternalPort + 1;
+        public static int MCPBridgePublicPort { get; set; }
         public static string EnsureMCPServerToken() { UnityEditor.EditorApplication.AssertMainThread(); return "test-token"; }
     }
 
