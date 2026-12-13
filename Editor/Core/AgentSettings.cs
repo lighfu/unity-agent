@@ -432,35 +432,27 @@ namespace AjisaiFlow.UnityAgent.Editor
             set => SettingsStore.SetInt(MCPServerModeKey, (int)value);
         }
 
-        /// <summary>
-        /// Bridge モード時に Unity ↔ bridge 間 TCP に使う内部ポート。
-        /// プロジェクトパスから FNV-1a で派生させて衝突しにくい数値にする。
-        /// </summary>
+        internal static int DefaultBridgePublicPort => DeriveBridgePort(17000, 1000);
+
         public static int MCPBridgeInternalPort
         {
-            get
-            {
-                int port = SettingsStore.GetInt("UnityAgent_MCPBridgeInternalPort", 0);
-                if (port > 0) return port;
-                int derived = DeriveBridgePort(17000, 1000) + 1; // odd number for internal
-                SettingsStore.SetInt("UnityAgent_MCPBridgeInternalPort", derived);
-                return derived;
-            }
+            get => GetBridgePort("UnityAgent_MCPBridgeInternalPort", 1);
+            internal set => SettingsStore.SetInt("UnityAgent_MCPBridgeInternalPort", value);
         }
 
-        /// <summary>
-        /// MCP クライアントが叩く公開ポート。プロジェクトパスから派生 (内部ポート - 1)。
-        /// </summary>
         public static int MCPBridgePublicPort
         {
-            get
-            {
-                int port = SettingsStore.GetInt("UnityAgent_MCPBridgePublicPort", 0);
-                if (port > 0) return port;
-                int derived = DeriveBridgePort(17000, 1000); // even number for public
-                SettingsStore.SetInt("UnityAgent_MCPBridgePublicPort", derived);
-                return derived;
-            }
+            get => GetBridgePort("UnityAgent_MCPBridgePublicPort", 0);
+            internal set => SettingsStore.SetInt("UnityAgent_MCPBridgePublicPort", value);
+        }
+
+        private static int GetBridgePort(string key, int offset)
+        {
+            int port = SettingsStore.GetInt(key, 0);
+            if (port > 0 && port <= 65535) return port;
+            port = DefaultBridgePublicPort + offset;
+            SettingsStore.SetInt(key, port);
+            return port;
         }
 
         /// <summary>

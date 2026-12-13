@@ -28,9 +28,11 @@ internal static class Program
         AgentSettings.MCPServerEnabled = true;
         AgentSettings.MCPServerMode = MCPServerMode.Bridge;
         AgentSettings.MCPBridgeInternalPort = peer.Port;
+        AgentSettings.MCPBridgePublicPort = peer.Port == 17932 ? 17933 : 17932;
         try
         {
             Run("starts after reload without delayCall or natural updates", () => Startup(peer), ref failed);
+            Run("rejects invalid and occupied ports without disconnecting", () => InvalidPorts(peer), ref failed);
             Run("reports compilation, transitions and a stalled main thread without editor updates", () => Readiness(peer), ref failed);
             Run("executes queued background calls on main thread across frame limit", () => QueuedCalls(peer), ref failed);
             Run("reconnects after real bridge EOF without natural updates", () => Reconnect(peer), ref failed);
@@ -40,6 +42,17 @@ internal static class Program
             Run("disabling stops the background wakeup timer", Disable, ref failed);
             Run("assembly reload disconnects and stops the wakeup timer", () => Reload(peer), ref failed);
             Run("explicit tick signal works while the wakeup timer is stopped", ExplicitTickWhileStopped, ref failed);
+            Run("saves ports while disabled without starting the bridge", () =>
+            {
+                AgentSettings.MCPServerEnabled = false;
+                File.Delete(Path.Combine(bridgeDir, "Bridge.lock"));
+                int original = AgentSettings.MCPBridgePublicPort;
+                Assert(AgentMCPServerBootstrap.TryApplyBridgePorts(original, peer.Port), "unchanged ports failed");
+                Assert(AgentMCPServerBootstrap.TryApplyBridgePorts(peer.Port, original), "port swap failed");
+                Assert(AgentSettings.MCPBridgePublicPort == peer.Port && AgentSettings.MCPBridgeInternalPort == original,
+                    "ports were not saved");
+                Assert(!AgentMCPBridgeClient.Shared.IsStarting && !AgentMCPBridgeClient.Shared.IsConnected, "bridge restarted");
+            }, ref failed);
         }
         finally
         {
@@ -57,6 +70,21 @@ internal static class Program
         WaitFor(() => AgentMCPBridgeClient.Shared.IsConnected && peer.Current != null, "initial connection");
         Assert(ModalAutoAnswer.InitializeCount == 1, "modal rules did not initialize without delayCall");
         WaitFor(() => EditorApplication.WorkerSignalCount > 0, "timer worker tick");
+    }
+
+    static void InvalidPorts(BridgePeer peer)
+    {
+        using var busy = new TcpListener(IPAddress.Loopback, 0);
+        busy.Start();
+        int occupied = ((IPEndPoint)busy.LocalEndpoint).Port;
+        int original = AgentSettings.MCPBridgePublicPort;
+        Assert(!AgentMCPServerBootstrap.TryApplyBridgePorts(0, peer.Port), "accepted zero");
+        Assert(!AgentMCPServerBootstrap.TryApplyBridgePorts(original, 65536), "accepted out of range");
+        Assert(!AgentMCPServerBootstrap.TryApplyBridgePorts(peer.Port, peer.Port), "accepted identical ports");
+        Assert(!AgentMCPServerBootstrap.TryApplyBridgePorts(occupied, peer.Port), "accepted occupied port");
+        Assert(AgentSettings.MCPBridgePublicPort == original && AgentSettings.MCPBridgeInternalPort == peer.Port,
+            "failed edit changed settings");
+        Assert(AgentMCPBridgeClient.Shared.IsConnected, "failed edit disconnected bridge");
     }
 
     static void Readiness(BridgePeer peer)

@@ -1,4 +1,11 @@
 ﻿{
+  "公開ポート (MCP)": "Public port (MCP)",
+  "内部ポート (Unity)": "Internal port (Unity)",
+  "自動設定に戻す": "Restore automatic ports",
+  "ポートを変更できません。使用状況と Bridge のログを確認してください。": "Could not change ports. Check port availability and the Bridge log.",
+  "Bridge のポートを保存しました。": "Bridge ports saved.",
+  "公開・内部ポートには 1～65535 の異なる整数を指定してください。": "Enter two different port numbers from 1 to 65535.",
+  "変更すると稼働中の Bridge が再起動します。公開ポートを変更した場合はクライアントの URL も更新してください。": "Changes restart the running Bridge. Update the client URL if you change the public port.",
   "⚠ 会話ログ送信が有効です — 個人情報を入力しないでください": "⚠ Conversation log sending is enabled — Do not enter personal information",
   "⚠ 個人情報を含むメッセージを入力しないでください。送信されたログは製品改善にのみ使用されます。": "⚠ Do not enter messages containing personal information. Sent logs are used only for product improvement.",
   "✨ 考え中{0}": "✨ Thinking{0}",
