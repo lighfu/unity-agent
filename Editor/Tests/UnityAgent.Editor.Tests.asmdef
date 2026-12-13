@@ -18,6 +18,8 @@
     "optionalUnityReferences": [
         "TestAssemblies"
     ],
-    "versionDefines": [],
+    "versionDefines": [
+        { "name": "com.vrchat.avatars", "expression": "", "define": "VRC_AVATARS_SDK" }
+    ],
     "noEngineReferences": false
 }
