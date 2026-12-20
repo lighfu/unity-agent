@@ -6,6 +6,15 @@
 
 ## [Unreleased]
 
+### Changed
+
+- Codex CLI のモデルの選択肢を、ChatGPT サインインで選べる現行のモデルに入れ替えました。`gpt-6.3-astra`・`gpt-6.2-sol`・`gpt-6.1-terra`・`gpt-6-luna`・`gpt-6.2-astra`・`gpt-6-astra`・`gpt-6.1-sol` を選べます。既定は従来どおり「CLIデフォルト」で、Codex CLI が選ぶモデルを使います。
+- モデルを指定していないときのコンテキスト上限と推論の強さの選択肢は、`gpt-6.2-sol` を基準にするようにしました。これまでの基準だった `gpt-5.3-codex` は、ChatGPT サインインでは非推奨で、API でも 2027-04-01 に提供が終わります。
+
+### Removed
+
+- Codex CLI の選択肢から `gpt-5.6-sol`・`gpt-5.6-terra`・`gpt-5.6-luna`・`gpt-5.3-codex` を外しました。`gpt-5.6-sol` と `gpt-5.6-terra` は Codex のモデル選択から外れ、2026-12-23 からは `gpt-6.2-sol` と `gpt-6.1-terra` に自動で切り替わります。設定に保存済みのモデル名は書き換えません。
+
 ## [0.19.0] - 2026-12-14
 
 ### Added

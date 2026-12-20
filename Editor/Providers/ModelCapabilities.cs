@@ -778,27 +778,45 @@ namespace AjisaiFlow.UnityAgent.Editor.Providers
 
             // ── Codex CLI 専用モデル ── (Codex CLI ドロップダウンの先頭グループ)
             // 一覧・コンテキスト長・最大出力は learn.chatgpt.com/docs/models と
-            // developers.openai.com/api/docs/models/* に準拠 (2026-09-16 時点)。
+            // developers.openai.com/api/docs/models/* に準拠 (2026-12-20 時点)。
             // モデルごとに使える推論の強さは Codex CLI 側がサーバーのモデルカタログから受け取るもので、
             // CLI に固定で入っていない。UnityAgent 側は静的な写しを持つしかない。
             //
-            // gpt-5.3-codex-spark は一覧に入れていない。推論フェーズを持たない設計 (強さ非対応) で
-            // コンテキスト長・最大出力も非公開のため、この表の列を埋められないため。カスタムモデル欄に
-            // 書けば使えて、その場合は強さを送らない (CodexCliProvider.NoEffortModels)。
+            // 並びは learn.chatgpt.com/docs/models の推奨順 (Astra → Sol → Terra → Luna)、
+            // その後ろに同ページの「Additional models」を置く。
+            // 入力上限と最大出力は API のモデルページの値 (コンテキスト 1,050,000 のうち出力の 128,000 を
+            // 除いた 922,000 が入力の上限)。ChatGPT サインインで使うときの Codex 既定のコンテキストは
+            // これより小さく、Astra 系が 272,000、Sol 系が 500,000。
+            // ModelCapability はモデル ID ごとに 1 つで OpenAI プロバイダーと共有するので、ここは API の値に揃える。
+            Reg(d, "gpt-6.3-astra", "GPT-6.3 Astra",
+                922000, 128000, true, 0, 0, true, dropdowns: cdx);
+            Reg(d, "gpt-6.2-sol", "GPT-6.2 Sol",
+                922000, 128000, true, 0, 0, true, dropdowns: cdx);
+            Reg(d, "gpt-6.1-terra", "GPT-6.1 Terra",
+                922000, 128000, true, 0, 0, true, dropdowns: cdx);
+            Reg(d, "gpt-6-luna", "GPT-6 Luna",
+                922000, 128000, true, 0, 0, true, dropdowns: cdx);
+            Reg(d, "gpt-6.2-astra", "GPT-6.2 Astra",
+                922000, 128000, true, 0, 0, true, dropdowns: cdx);
             Reg(d, "gpt-6-astra", "GPT-6 Astra",
-                1050000, 128000, true, 0, 0, false, dropdowns: cdx);
+                922000, 128000, true, 0, 0, true, dropdowns: cdx);
+            Reg(d, "gpt-6.1-sol", "GPT-6.1 Sol",
+                922000, 128000, true, 0, 0, true, dropdowns: cdx);
+            // gpt-5.6-sol / gpt-5.6-terra は 2026-12-02 に Codex のモデル選択から外れ、
+            // 2026-12-23 からは次の発言で gpt-6.2-sol / gpt-6.1-terra に切り替わる。
+            // gpt-5.6-luna は現行の一覧に無い。gpt-5.3-codex は ChatGPT サインインでは非推奨で、
+            // API でも 2027-04-01 に提供が終わる (後継は gpt-6.2-sol)。
+            // どれもドロップダウンから外し、保存された設定の性能照会のためだけに残す。
             Reg(d, "gpt-5.6-sol", "GPT-5.6 Sol",
-                1050000, 128000, true, 0, 0, false, dropdowns: cdx);
+                1050000, 128000, true, 0, 0, false, deprecated: true);
             Reg(d, "gpt-5.6-terra", "GPT-5.6 Terra",
-                1050000, 128000, true, 0, 0, false, dropdowns: cdx);
+                1050000, 128000, true, 0, 0, false, deprecated: true);
             Reg(d, "gpt-5.6-luna", "GPT-5.6 Luna",
-                1050000, 128000, true, 0, 0, false, dropdowns: cdx);
-            // gpt-5.3-codex は ChatGPT サインイン経由では選べない (API キーでの利用のみ)。
-            // 現行のドキュメントには残っているので一覧にも残す。強さは max を受け付けない。
+                1050000, 128000, true, 0, 0, false, deprecated: true);
             Reg(d, "gpt-5.3-codex", "GPT-5.3 Codex",
-                400000, 128000, true, 0, 0, false, dropdowns: cdx);
-            // gpt-5.2-codex / gpt-5.1-codex-max / gpt-5.1-codex-mini / codex-mini は
-            // 現行の一覧から消えたため登録ごと削除した。
+                400000, 128000, true, 0, 0, false, deprecated: true);
+            // gpt-5.3-codex-spark (2026-09-14) / gpt-5.2-codex / gpt-5.1-codex-max /
+            // gpt-5.1-codex-mini / codex-mini は提供が終わったため登録ごと削除した。
 
             // ── OpenAI ──
             Reg(d, "gpt-5.5", "GPT-5.5",
