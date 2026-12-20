@@ -39,7 +39,6 @@ namespace AjisaiFlow.UnityAgent.Editor
         private const string DisabledToolsKey = "UnityAgent_DisabledTools";
         private const string EnabledExternalToolsKey = "UnityAgent_EnabledExternalTools";
         private const string UILanguageKey = "UnityAgent_UILanguage";
-        private const string DiscordLoggingEnabledKey = "UnityAgent_DiscordLoggingEnabled";
         private const string ConsoleInfoKey = "UnityAgent_ConsoleInfo";
         private const string ConsoleDebugKey = "UnityAgent_ConsoleDebug";
         private const string DebugModeKey = "UnityAgent_DebugMode";
@@ -248,23 +247,6 @@ namespace AjisaiFlow.UnityAgent.Editor
         {
             get => SettingsStore.GetBool(ConfirmDestructiveKey, true);
             set => SettingsStore.SetBool(ConfirmDestructiveKey, value);
-        }
-
-        /// <summary>
-        /// 値が変化した瞬間に発火される。チャット画面の警告ストリップ等が購読する。
-        /// </summary>
-        public static event Action<bool> DiscordLoggingEnabledChanged;
-
-        public static bool DiscordLoggingEnabled
-        {
-            get => SettingsStore.GetBool(DiscordLoggingEnabledKey, false);
-            set
-            {
-                var prev = SettingsStore.GetBool(DiscordLoggingEnabledKey, false);
-                SettingsStore.SetBool(DiscordLoggingEnabledKey, value);
-                if (prev != value)
-                    DiscordLoggingEnabledChanged?.Invoke(value);
-            }
         }
 
         // MCP worker threads must not initialize or read the settings dictionary while logging.
