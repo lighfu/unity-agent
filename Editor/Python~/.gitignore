@@ -1,1 +1,3 @@
 *.task
+
+__pycache__/

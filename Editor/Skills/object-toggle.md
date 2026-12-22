@@ -101,15 +101,10 @@ Get the FX AnimatorController asset path.
 <tool name="AddAnimatorLayer">
 <arg name="controllerPath">fxControllerPath</arg>
 <arg name="layerName">Toggle_toggleName</arg>
-</tool>
-```
-```
-<tool name="SetAnimatorLayerWeight">
-<arg name="controllerPath">fxControllerPath</arg>
-<arg name="layerIndex">layerIndex</arg>
 <arg name="weight">1.0</arg>
 </tool>
 ```
+The result reports the new layer's index (use it as layerIndex below) and its weight. The weight must be 1.0; a layer with weight 0 has no effect (fix it with SetAnimatorLayerWeight).
 
 ### Step 6: Add States
 ```

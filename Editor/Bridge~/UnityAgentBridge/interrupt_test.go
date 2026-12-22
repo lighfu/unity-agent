@@ -3,7 +3,6 @@ package main
 import (
 	"bufio"
 	"encoding/json"
-	"errors"
 	"net"
 	"os"
 	"strings"
@@ -57,7 +56,7 @@ func startFakeUnityWithHello(t *testing.T, bridge *Bridge, hello wireMsg) (net.C
 		t.Fatalf("read hello_ack: %v", err)
 	}
 	var ack wireMsg
-	if err := json.Unmarshal([]byte(line), &ack); err != nil || ack.Type != "hello_ack" || !ack.OK {
+	if err := json.Unmarshal([]byte(line), &ack); err != nil || ack.Type != "hello_ack" || !ack.OK || !ack.UnityStatus {
 		t.Fatalf("unexpected hello_ack: %q (err=%v)", line, err)
 	}
 	return unity, reader
@@ -302,11 +301,9 @@ func TestOwnerExitAnswersQueuedAndDispatchedCallsAndRefusesNewOnes(t *testing.T)
 		Response: make(chan callResult, 1),
 		Created:  time.Now(),
 	}
-	bridge.mu.Lock()
-	bridge.pending[late.ID] = late
-	bridge.mu.Unlock()
-	if err := bridge.dispatchToUnity(late); !errors.Is(err, errOwnerExited) {
-		t.Fatalf("dispatch after owner exit returned %v, want errOwnerExited", err)
+	denial := bridge.admitUnityCall(late, "")
+	if denial == nil || denial.ErrCode != errCodeInterrupted || denial.Error != "Unity exited before this call could run" {
+		t.Fatalf("admission after owner exit returned %+v, want an owner-exit error", denial)
 	}
 	assertNotPending(t, bridge, late.ID)
 }

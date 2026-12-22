@@ -19,6 +19,13 @@ namespace AjisaiFlow.UnityAgent.Editor.Tools
 The code runs inside a static Execute() method. Use 'return' to return a result string.
 Always requires user confirmation.
 
+Language level: C# 9.0, the same as a normal Unity 2022.3 script, compiled by the Roslyn compiler bundled
+with the editor. Local functions, `default` literals, tuples of 8+ elements, switch expressions and the
+newer patterns all work. If that compiler cannot be started (or rejects the reference set), the legacy
+Mono compiler is used instead
+(about C# 7.0: no local functions, no `default` literal, no tuples of 8+ elements), and a compile error
+then says so.
+
 Debug.Log is NOT the return channel. A script that only logs is reported as '(no return value)' and the
 lines it wrote are repeated back, so a forgotten 'return' costs no re-run — but 'return' is still the way
 to get a value out.
@@ -33,19 +40,22 @@ usings: ';' separated extra namespaces to add on top of the defaults
   plus 'using Object = UnityEngine.Object' so that Object.FindObjectsOfType / Object.DestroyImmediate
   compile — System and UnityEngine both define Object, and without the alias they are ambiguous here
   even though the same line is fine in a normal Unity script).
-members: extra declarations placed at CLASS scope, beside the generated Execute() — helper methods,
-  iterators, nested types. The compiler used here does not accept local functions, so a method cannot be
-  declared inside `code`; this is where one goes. `code` calls it as a plain static method:
+members: extra declarations placed at CLASS scope beside the generated Execute(), such as helper methods
+  shared across calls, iterators and nested types. A helper can also be a local function inside `code`.
+  With the fallback compiler, members is the only place a method can go. `code` calls a members method
+  as a plain static method:
     code    = ""return Collect();""
     members = ""static string Collect() { return GameObject.FindObjectsOfType<GameObject>().Length + "" objects""; }""
   Compile errors inside it are reported as 'members line N', numbered from the start of your members text.
 
 additionalReferences: ';' separated assembly names to add to the compiler's reference set.
-  The default set is a whitelist (see ToolUtility.IsScriptReference) because referencing all
-  300+ loaded assemblies overflows the Windows command-line limit. If a BCL type fails to
-  resolve — 'HashSet<>' and friends are the usual suspects — pass the assembly that defines it,
-  e.g. additionalReferences='System.Core'. Compile errors list the current reference set so you
-  can see what was actually available.
+  The default set is a whitelist (see ToolUtility.IsScriptReference). The fallback compiler takes
+  references on a command line, and referencing all 300+ loaded assemblies overflows the Windows
+  limit. The facade assemblies of the runtime (System.Runtime etc.) are always referenced by the
+  C# 9.0 compiler. If a type fails to resolve — 'HashSet<>' and friends, or CS0012 'defined in an
+  assembly that is not referenced' — pass the assembly that defines it, e.g.
+  additionalReferences='System.Core'. Compile errors list the current reference set so you can see
+  what was actually available.
 
 Reflection tip: prefer InvokeMember for one-off internal API calls. It always uses
 BindingFlags.Instance|Static|Public|NonPublic, so the classic 'forgot Instance, silently got null,
@@ -232,6 +242,12 @@ then NullReferenceException' failure cannot happen.")]
             new OverlapHint("a wait for compilation, without a hand-written poll loop",
                 new[] { "WaitForCompilation" },
                 "EditorApplication.isCompiling"),
+            new OverlapHint("edited scripts imported, compiled, reloaded and verified as loaded in one call",
+                new[] { "ApplyScriptChanges" },
+                "RequestScriptCompilation", "ModuleVersionId", "scriptCompilationFailed"),
+            new OverlapHint("editor updates, repaints and player-loop ticks pushed without focus, with a count of what advanced",
+                new[] { "PumpEditorUpdates" },
+                "QueuePlayerLoopUpdate", "RepaintAllViews", "SignalTick"),
             new OverlapHint("declarative access to internal members, and a listing of them to call from",
                 new[] { "InvokeMember", "DescribeType" },
                 "BindingFlags", "GetMethod(", "GetField(", "GetProperty("),
@@ -1244,9 +1260,31 @@ listing shows the same name as more than one kind, that is the order it will be 
         // ── compilation helpers ──────────────────────────────────────────────
 
         /// <summary>
+        /// Why the bundled C# 9.0 compiler is not used in this domain, or null while it still is.
+        /// Set the first time it cannot be found or started (or times out), so a broken environment
+        /// costs at most one failed attempt per domain; a domain reload resets it.
+        /// </summary>
+        private static string s_roslynDisabledReason;
+
+        /// <summary>Fallback reasons already logged, so the console gets each one once.</summary>
+        private static readonly HashSet<string> s_loggedFallbackReasons = new HashSet<string>(StringComparer.Ordinal);
+
+        /// <summary>
+        /// Reference sets (ScriptCompilerSupport.ReferenceSetKey) the C# 9.0 compiler has rejected, with
+        /// the reason. A rejected set is rejected again on every call, so later calls with the same set
+        /// skip straight to the legacy compiler instead of compiling twice. Per set, not global, because
+        /// additionalReferences changes the set; a domain reload resets it.
+        /// </summary>
+        private static readonly Dictionary<string, string> s_rejectedReferenceSets = new Dictionary<string, string>(StringComparer.Ordinal);
+
+        /// <summary>
         /// Compiles a RunEditorScript body and hands back its entry point, or a formatted compile
         /// error. Shared by RunEditorScript and RunEditorScriptAsync so the two cannot drift in
         /// what they accept, nor in how they explain an unresolved type.
+        ///
+        /// The script is compiled as C# 9.0 by the Roslyn compiler bundled with the editor. If that
+        /// compiler cannot be found or started, or rejects the reference set itself, the legacy Mono
+        /// compiler (CodeDom, about C# 7.0) is used instead, and its compile errors say so.
         /// </summary>
         internal static bool TryCompileScript(string code, string usings, string additionalReferences,
                                               string members, out MethodInfo entryPoint, out string error)
@@ -1255,58 +1293,113 @@ listing shows the same name as more than one kind, that is the order it will be 
             error = null;
 
             var extraUsings = SplitList(usings);
-            string fullSource = BuildSource(code, extraUsings, members, out int lineOffset,
-                                            out int membersOffset);
+            string fullSource = ScriptCompilerSupport.BuildSource(code, extraUsings, members, out int lineOffset,
+                                                                  out int membersOffset);
+            var referencePaths = CollectReferencePaths(SplitList(additionalReferences), out var referencedNames);
 
+            // ── C# 9.0: the Roslyn compiler bundled with the editor ──
+            string fallbackReason = s_roslynDisabledReason;
+            List<string> roslynReferences = null;
+            string referenceSetKey = null;
+            if (fallbackReason == null)
+            {
+                roslynReferences = BuildRoslynReferences(referencePaths);
+                referenceSetKey = ScriptCompilerSupport.ReferenceSetKey(roslynReferences);
+                if (s_rejectedReferenceSets.TryGetValue(referenceSetKey, out string rejectedReason))
+                    fallbackReason = rejectedReason;
+            }
+            if (fallbackReason == null)
+            {
+                bool isWindows = Application.platform == RuntimePlatform.WindowsEditor;
+                if (!ScriptCompilerSupport.TryLocateRoslyn(EditorApplication.applicationContentsPath, isWindows,
+                                                           out string dotnetPath, out string cscPath,
+                                                           out string locateReason))
+                {
+                    fallbackReason = DisableRoslyn(locateReason);
+                }
+                else
+                {
+                    var roslyn = ScriptCompilerSupport.CompileWithRoslyn(dotnetPath, cscPath, fullSource,
+                                                                         roslynReferences,
+                                                                         normalizeSlashes: isWindows);
+                    switch (roslyn.Status)
+                    {
+                        case ScriptCompilerSupport.RoslynStatus.Succeeded:
+                            Assembly assembly;
+                            try
+                            {
+                                assembly = Assembly.Load(roslyn.AssemblyBytes);
+                            }
+                            catch (Exception ex)
+                            {
+                                error = "Compile succeeded but the compiled script could not be loaded: " + ex.Message;
+                                return false;
+                            }
+                            return TryGetEntryPoint(assembly, out entryPoint, out error);
+
+                        case ScriptCompilerSupport.RoslynStatus.CompileErrors:
+                            error = ScriptCompilerSupport.FormatCompileErrors(roslyn.Diagnostics, lineOffset, membersOffset,
+                                                                              referencedNames, null);
+                            return false;
+
+                        case ScriptCompilerSupport.RoslynStatus.ReferenceErrors:
+                            // Specific to this call's reference set (additionalReferences can change it), so
+                            // the C# 9.0 compiler stays enabled for other sets; this set is remembered and
+                            // goes straight to the legacy compiler next time.
+                            fallbackReason = roslyn.FailureReason;
+                            s_rejectedReferenceSets[referenceSetKey] = fallbackReason;
+                            LogFallbackOnce($"[UnityAgent] RunEditorScript: the bundled C# 9.0 compiler {fallbackReason}; " +
+                                            "this script is compiled with the legacy Mono compiler (about C# 7.0) instead.");
+                            break;
+
+                        default:
+                            fallbackReason = DisableRoslyn(roslyn.FailureReason);
+                            break;
+                    }
+                }
+            }
+
+            // ── fallback: the legacy Mono compiler through CodeDom (about C# 7.0) ──
             var provider = new CSharpCodeProvider();
             var compilerParams = new CompilerParameters
             {
                 GenerateInMemory = true,
                 GenerateExecutable = false
             };
-            var referenced = CollectReferences(compilerParams, SplitList(additionalReferences));
+            foreach (string path in referencePaths)
+                compilerParams.ReferencedAssemblies.Add(path);
             var results = provider.CompileAssemblyFromSource(compilerParams, fullSource);
 
             if (results.Errors.HasErrors)
             {
-                var sb = new StringBuilder();
-                sb.AppendLine("Compile Error:");
-                bool sawMissingType = false;
+                var diags = new List<ScriptCompilerSupport.ScriptDiagnostic>();
                 foreach (CompilerError err in results.Errors)
                 {
-                    if (err.IsWarning) continue;
-                    int line = err.Line - lineOffset;
-                    // members sits after everything else, so its lines are the largest — test it first.
-                    if (membersOffset >= 0 && err.Line > membersOffset)
-                        sb.AppendLine($"  members line {err.Line - membersOffset}: {err.ErrorText}");
-                    else if (line > 0)
-                        sb.AppendLine($"  Line {line}: {err.ErrorText}");
-                    else
-                        // The error sits in the generated wrapper, which the caller never wrote. A zero or
-                        // negative line number sends them hunting for a line that does not exist; the only
-                        // thing they can act on is the argument that produced it.
-                        sb.AppendLine($"  (in the generated preamble, not in your code): {err.ErrorText} " +
-                                      "— check `usings`: entries are ';' separated and each must be a bare " +
-                                      "namespace, with no newlines.");
-                    // CS0246 (type not found) / CS0234 (namespace member missing) almost always
-                    // mean a missing /reference:, not a typo in the user's code.
-                    if (err.ErrorNumber == "CS0246" || err.ErrorNumber == "CS0234")
-                        sawMissingType = true;
+                    diags.Add(new ScriptCompilerSupport.ScriptDiagnostic
+                    {
+                        Id = err.ErrorNumber,
+                        Message = err.ErrorText,
+                        Line = err.Line,
+                        Column = err.Column,
+                        IsWarning = err.IsWarning,
+                    });
                 }
-
-                if (sawMissingType)
-                {
-                    sb.AppendLine();
-                    sb.AppendLine("A type could not be resolved. Referenced assemblies were:");
-                    sb.AppendLine("  " + string.Join(", ", referenced.OrderBy(r => r, StringComparer.Ordinal)));
-                    sb.AppendLine("Pass the missing one via additionalReferences (e.g. 'System.Core'), " +
-                                  "and any missing namespace via usings.");
-                }
-                error = sb.ToString().TrimEnd();
+                string note = "Compiled with the fallback Mono compiler (about C# 7.0): local functions, `default` " +
+                              "literals and tuples of 8+ elements are not available — move helpers into `members`, " +
+                              "write default(T), use fewer tuple elements. Reason the C# " +
+                              ScriptCompilerSupport.LanguageVersion + " compiler was not used: " +
+                              (fallbackReason ?? "unknown") + ".";
+                error = ScriptCompilerSupport.FormatCompileErrors(diags, lineOffset, membersOffset, referencedNames, note);
                 return false;
             }
 
-            var type = results.CompiledAssembly.GetType("AgentScript.DynamicScript");
+            return TryGetEntryPoint(results.CompiledAssembly, out entryPoint, out error);
+        }
+
+        private static bool TryGetEntryPoint(Assembly assembly, out MethodInfo entryPoint, out string error)
+        {
+            error = null;
+            var type = assembly?.GetType("AgentScript.DynamicScript");
             entryPoint = type?.GetMethod("Execute", BindingFlags.Public | BindingFlags.Static);
             if (entryPoint == null)
             {
@@ -1314,6 +1407,20 @@ listing shows the same name as more than one kind, that is the order it will be 
                 return false;
             }
             return true;
+        }
+
+        private static string DisableRoslyn(string reason)
+        {
+            s_roslynDisabledReason = string.IsNullOrEmpty(reason) ? "unknown failure" : reason;
+            LogFallbackOnce($"[UnityAgent] RunEditorScript: bundled Roslyn unavailable ({s_roslynDisabledReason}); " +
+                            "using the legacy Mono compiler (about C# 7.0) for this session.");
+            return s_roslynDisabledReason;
+        }
+
+        private static void LogFallbackOnce(string message)
+        {
+            if (s_loggedFallbackReasons.Add(message))
+                Debug.LogWarning(message);
         }
 
         private static List<string> SplitList(string raw)
@@ -1326,14 +1433,15 @@ listing shows the same name as more than one kind, that is the order it will be 
         }
 
         /// <summary>
-        /// Adds whitelisted assemblies plus any explicitly requested extras to the compiler
-        /// parameters. Returns the simple names actually referenced, for error reporting:
-        /// when a type fails to resolve, the reference set is the first thing worth seeing.
+        /// Paths of the whitelisted assemblies plus any explicitly requested extras. referencedNames
+        /// gets the simple names actually referenced, for error reporting: when a type fails to
+        /// resolve, the reference set is the first thing worth seeing.
         /// </summary>
-        private static List<string> CollectReferences(CompilerParameters compilerParams, List<string> additional)
+        private static List<string> CollectReferencePaths(List<string> additional, out List<string> referencedNames)
         {
             var extra = new HashSet<string>(additional, StringComparer.OrdinalIgnoreCase);
-            var referenced = new List<string>();
+            var paths = new List<string>();
+            referencedNames = new List<string>();
 
             foreach (var asm in AppDomain.CurrentDomain.GetAssemblies())
             {
@@ -1342,8 +1450,8 @@ listing shows the same name as more than one kind, that is the order it will be 
                     if (string.IsNullOrEmpty(asm.Location)) continue;
                     string name = asm.GetName().Name;
                     if (!ToolUtility.IsScriptReference(name) && !extra.Contains(name)) continue;
-                    compilerParams.ReferencedAssemblies.Add(asm.Location);
-                    referenced.Add(name);
+                    paths.Add(asm.Location);
+                    referencedNames.Add(name);
                 }
                 catch
                 {
@@ -1352,84 +1460,51 @@ listing shows the same name as more than one kind, that is the order it will be 
             }
 
             foreach (var want in extra)
-                if (!referenced.Contains(want, StringComparer.OrdinalIgnoreCase))
-                    referenced.Add($"{want} (NOT LOADED — could not reference)");
+                if (!referencedNames.Contains(want, StringComparer.OrdinalIgnoreCase))
+                    referencedNames.Add($"{want} (NOT LOADED — could not reference)");
 
-            return referenced;
+            return paths;
         }
 
         /// <summary>
-        /// Wraps the submitted body in the shell that makes it compilable, and reports how many lines that
-        /// shell put in front of it so compile errors can be renumbered into the caller's own line numbers.
-        ///
-        /// The count is MEASURED, not hardcoded. A constant here shifts every reported error line by one
-        /// the first time somebody adds a using to the preamble, and a line number that is quietly off by
-        /// one is far harder to notice than one that is obviously wrong.
+        /// The reference set for the C# 9.0 compiler: the whitelist, then mscorlib (required with
+        /// /nostdlib — mcs added it implicitly), then every type-forwarding facade of the runtime
+        /// (System.Runtime, netstandard, ...). Roslyn reports CS0012 for a whitelisted package built
+        /// against a facade that is not referenced, where mcs looked the other way; Unity's own compile
+        /// references all of them too. De-duplicated by file name, first one wins, which avoids
+        /// CS1704 (two assemblies with the same simple name).
         /// </summary>
-        private static string BuildSource(string code, List<string> extraUsings, string members,
-                                          out int lineOffset, out int membersOffset)
+        private static List<string> BuildRoslynReferences(List<string> whitelistPaths)
         {
-            var preamble = new List<string>
+            var all = new List<string>(whitelistPaths);
+            try
             {
-                "using System;",
-                "using System.Linq;",
-                "using System.Collections.Generic;",
-                "using System.Text;",
-                "using UnityEngine;",
-                "using UnityEditor;",
-                // System.Object and UnityEngine.Object both exist, so the most common line in any editor
-                // script — Object.FindObjectsOfType<T>() — does not compile once both namespaces are open.
-                // A plain Unity project never hits this because it has no 'using System;' at the top; only
-                // scripts submitted here do. The alias does not shadow the 'object' keyword, and code that
-                // already writes UnityEngine.Object in full keeps working.
-                "using Object = UnityEngine.Object;",
-            };
-            preamble.AddRange(extraUsings.Select(ns => $"using {ns.TrimEnd(';')};"));
-            preamble.Add("namespace AgentScript {");
-            preamble.Add("  public static class DynamicScript {");
-            preamble.Add("    public static object Execute() {");
-
-            var sb = new StringBuilder();
-            lineOffset = 0;
-            foreach (string line in preamble)
+                string mscorlib = typeof(object).Assembly.Location;
+                if (!string.IsNullOrEmpty(mscorlib))
+                {
+                    all.Add(mscorlib);
+                    string facades = System.IO.Path.Combine(System.IO.Path.GetDirectoryName(mscorlib), "Facades");
+                    if (System.IO.Directory.Exists(facades))
+                        all.AddRange(System.IO.Directory.GetFiles(facades, "*.dll")
+                                                        .OrderBy(f => f, StringComparer.OrdinalIgnoreCase));
+                }
+            }
+            catch
             {
-                sb.AppendLine(line);
-                // Counted per emitted LINE, not per entry: SplitList only breaks on ';' and ',', so a
-                // usings value containing a newline arrives as one entry and writes two source lines.
-                // Counting entries would put the off-by-N straight back.
-                lineOffset += 1 + line.Count(c => c == '\n');
+                // A missing mscorlib surfaces as CS0518 and falls back to the legacy compiler.
             }
 
-            sb.AppendLine(code);
-            int emitted = lineOffset + 1 + code.Count(c => c == '\n');
-
-            // If code doesn't contain a return statement, add a default return
-            if (!code.Contains("return "))
+            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var result = new List<string>();
+            foreach (string path in all)
             {
-                sb.AppendLine("      return null;");
-                emitted++;
+                string name;
+                try { name = System.IO.Path.GetFileNameWithoutExtension(path); }
+                catch { continue; }
+                if (string.IsNullOrEmpty(name) || !seen.Add(name)) continue;
+                result.Add(path);
             }
-
-            sb.AppendLine("    }");   // end Execute
-            emitted++;
-
-            // members goes at CLASS scope, after Execute. The compiler this tool uses does not accept
-            // local functions, so an iterator — the shape RunEditorScriptAsync tells callers to prefer —
-            // has nowhere to live inside the method body. Placing it after Execute also keeps every line
-            // number in `code` exactly where the caller wrote it.
-            if (string.IsNullOrWhiteSpace(members))
-            {
-                membersOffset = -1;
-            }
-            else
-            {
-                membersOffset = emitted;
-                sb.AppendLine(members);
-            }
-
-            sb.AppendLine("  }");
-            sb.AppendLine("}");
-            return sb.ToString();
+            return result;
         }
 
     }

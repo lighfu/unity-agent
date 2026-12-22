@@ -273,6 +273,69 @@ namespace AjisaiFlow.UnityAgent.Editor.Tools
             }
         }
 
+        /// <summary>
+        /// Read-only counterpart of <see cref="TryBringUnityToForeground"/>: never changes focus or z-order.
+        /// OS calls only, so it is safe from the MCP listener / Bridge reader thread while the main thread
+        /// is wedged (GetEditorState's windowState, #38).
+        ///
+        /// Foreground is decided by process id, not by comparing against the main window handle: any
+        /// top-level window of THIS process in front (main window, a floating EditorWindow, Preferences,
+        /// a modal) counts as Unity being in front. GetForegroundWindow returns NULL on the secure desktop,
+        /// a locked workstation, or mid focus change — that leaves <paramref name="foregroundKnown"/> false.
+        /// A minimized window can stay the foreground window when nothing else takes activation (the only
+        /// window minimized with Win+Down, SW_SHOWMINIMIZED), so an iconic foreground window of this process
+        /// does not count as "in front" — it reads as minimized.
+        ///
+        /// The main window is only resolved when Unity is not in front. <paramref name="cachedMainWindow"/>
+        /// is the handle MainThreadWatchdog cached while the editor was responsive; it is preferred because a
+        /// live Process.MainWindowHandle (a fresh EnumWindows pass) taken during a stall can land on a
+        /// floating EditorWindow or popup instead. The live lookup is the fallback when no valid cached
+        /// handle exists. Never throws; anything that could not be read stays false.
+        /// </summary>
+        public static void ReadUnityWindowFocus(out bool foregroundKnown, out bool foregroundIsUnity,
+                                                out bool mainWindowResolved, out bool mainWindowMinimized,
+                                                IntPtr cachedMainWindow = default)
+        {
+            foregroundKnown = foregroundIsUnity = mainWindowResolved = mainWindowMinimized = false;
+            try
+            {
+                bool foregroundIsIconicUnity = false;
+                IntPtr fg = GetForegroundWindow();
+                if (fg != IntPtr.Zero)
+                {
+                    GetWindowThreadProcessId(fg, out uint pid);
+                    if (pid != 0)
+                    {
+                        foregroundKnown = true;
+                        bool ours = pid == GetCurrentProcessId();
+                        foregroundIsIconicUnity = ours && IsIconic(fg);
+                        foregroundIsUnity = ours && !foregroundIsIconicUnity;
+                    }
+                }
+                if (foregroundIsUnity) return;
+
+                IntPtr main = cachedMainWindow != IntPtr.Zero && IsWindow(cachedMainWindow)
+                    ? cachedMainWindow
+                    : ResolveProcessMainWindow(out _);
+                if (main != IntPtr.Zero && IsWindow(main))
+                {
+                    mainWindowResolved = true;
+                    mainWindowMinimized = IsIconic(main);
+                }
+                if (foregroundIsIconicUnity)
+                {
+                    // Unity's own foreground window is minimized: that is a minimized editor even if the
+                    // main-window lookup failed or landed on some other (non-iconic) window of ours.
+                    mainWindowResolved = true;
+                    mainWindowMinimized = true;
+                }
+            }
+            catch
+            {
+                // Leave whatever was read; the caller classifies missing pieces as "unknown".
+            }
+        }
+
         // ─── Window geometry and identity ───
         // Everything needed to answer "which window is this, where is it, and is it showing anything"
         // without going through Unity's own EditorWindow list — required for non-Unity targets (VRChat,

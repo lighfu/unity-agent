@@ -11,6 +11,7 @@ using System.Threading;
 using AjisaiFlow.UnityAgent.Editor;
 using AjisaiFlow.UnityAgent.Editor.MCP;
 using UnityEditor;
+using UnityEditor.Compilation;
 
 internal static class Program
 {
@@ -27,15 +28,32 @@ internal static class Program
         AgentSettings.MCPServerEnabled = true;
         AgentSettings.MCPServerMode = MCPServerMode.Bridge;
         AgentSettings.MCPBridgeInternalPort = peer.Port;
+        AgentSettings.MCPBridgePublicPort = peer.Port == 17932 ? 17933 : 17932;
         try
         {
             Run("starts after reload without delayCall or natural updates", () => Startup(peer), ref failed);
+            Run("rejects invalid and occupied ports without disconnecting", () => InvalidPorts(peer), ref failed);
+            Run("reports compilation, transitions and a stalled main thread without editor updates", () => Readiness(peer), ref failed);
             Run("executes queued background calls on main thread across frame limit", () => QueuedCalls(peer), ref failed);
             Run("reconnects after real bridge EOF without natural updates", () => Reconnect(peer), ref failed);
             Run("old readers cannot disconnect rapid replacement connections", () => RapidReconnect(peer), ref failed);
+            Run("old tool completions cannot answer calls on a replacement connection", () => StaleCompletion(peer), ref failed);
+            Run("a detach is acked on the reader thread and a queued call it aborts never runs", () => DetachQueued(peer), ref failed);
             Run("disabling stops the background wakeup timer", Disable, ref failed);
             Run("assembly reload disconnects and stops the wakeup timer", () => Reload(peer), ref failed);
             Run("editor quit sends a distinct shutdown and stops the wakeup timer", () => Quit(peer), ref failed);
+            Run("explicit tick signal works while the wakeup timer is stopped", ExplicitTickWhileStopped, ref failed);
+            Run("saves ports while disabled without starting the bridge", () =>
+            {
+                AgentSettings.MCPServerEnabled = false;
+                File.Delete(Path.Combine(bridgeDir, "Bridge.lock"));
+                int original = AgentSettings.MCPBridgePublicPort;
+                Assert(AgentMCPServerBootstrap.TryApplyBridgePorts(original, peer.Port), "unchanged ports failed");
+                Assert(AgentMCPServerBootstrap.TryApplyBridgePorts(peer.Port, original), "port swap failed");
+                Assert(AgentSettings.MCPBridgePublicPort == peer.Port && AgentSettings.MCPBridgeInternalPort == original,
+                    "ports were not saved");
+                Assert(!AgentMCPBridgeClient.Shared.IsStarting && !AgentMCPBridgeClient.Shared.IsConnected, "bridge restarted");
+            }, ref failed);
         }
         finally
         {
@@ -53,8 +71,56 @@ internal static class Program
         WaitFor(() => AgentMCPBridgeClient.Shared.IsConnected && peer.Current != null, "initial connection");
         using var process = Process.GetCurrentProcess();
         Assert(peer.Current.UnityPid == process.Id, "hello did not identify the owning editor process");
-        Assert(ModalAutoAnswer.InitializeCount == 0, "test accidentally invoked delayCall");
+        Assert(ModalAutoAnswer.InitializeCount == 1, "modal rules did not initialize without delayCall");
         WaitFor(() => EditorApplication.WorkerSignalCount > 0, "timer worker tick");
+    }
+
+    static void InvalidPorts(BridgePeer peer)
+    {
+        using var busy = new TcpListener(IPAddress.Loopback, 0);
+        busy.Start();
+        int occupied = ((IPEndPoint)busy.LocalEndpoint).Port;
+        int original = AgentSettings.MCPBridgePublicPort;
+        Assert(!AgentMCPServerBootstrap.TryApplyBridgePorts(0, peer.Port), "accepted zero");
+        Assert(!AgentMCPServerBootstrap.TryApplyBridgePorts(original, 65536), "accepted out of range");
+        Assert(!AgentMCPServerBootstrap.TryApplyBridgePorts(peer.Port, peer.Port), "accepted identical ports");
+        Assert(!AgentMCPServerBootstrap.TryApplyBridgePorts(occupied, peer.Port), "accepted occupied port");
+        Assert(AgentSettings.MCPBridgePublicPort == original && AgentSettings.MCPBridgeInternalPort == peer.Port,
+            "failed edit changed settings");
+        Assert(AgentMCPBridgeClient.Shared.IsConnected, "failed edit disconnected bridge");
+    }
+
+    static void Readiness(BridgePeer peer)
+    {
+        var connection = peer.Current;
+        WaitFor(() => connection.Status?["status"].AsString == "ready", "initial ready state");
+        Assert(connection.Status["mainThreadAgeMs"].Type == JNode.JType.Number, "ready state omitted sample age");
+
+        CompilationPipeline.Start();
+        try
+        {
+            Assert(SpinWait.SpinUntil(() => connection.Status?["status"].AsString == "compiling", 2500),
+                "compilation did not publish without main-thread updates");
+        }
+        finally { CompilationPipeline.Finish(); }
+
+        EditorApplication.ChangePlayMode(PlayModeStateChange.ExitingEditMode);
+        try
+        {
+            Assert(SpinWait.SpinUntil(() => connection.Status?["status"].AsString == "play_mode_transition", 2500),
+                "Play Mode transition did not publish without main-thread updates");
+        }
+        finally { EditorApplication.ChangePlayMode(PlayModeStateChange.EnteredPlayMode); }
+
+        EditorApplication.Compiling = true;
+        try
+        {
+            WaitFor(() => connection.Status?["status"].AsString == "compiling", "sampled compilation state");
+            Assert(SpinWait.SpinUntil(() => connection.Status?["status"].AsString == "busy", 2500),
+                "stale main-thread snapshot still reported compiling");
+        }
+        finally { EditorApplication.Compiling = false; }
+        WaitFor(() => connection.Status?["status"].AsString == "ready", "ready state after updates resumed");
     }
 
     static void QueuedCalls(BridgePeer peer)
@@ -91,6 +157,48 @@ internal static class Program
     {
         AgentSettings.MCPServerEnabled = false;
         WaitForTimerStop();
+    }
+
+    static void StaleCompletion(BridgePeer peer)
+    {
+        var previous = peer.Current;
+        previous.SendCall("deferred-test", "old result");
+        WaitFor(() => Invoker.Deferred != null, "deferred call received");
+        previous.Dispose();
+        WaitFor(() => peer.Current != previous && AgentMCPBridgeClient.Shared.IsConnected, "replacement before completion");
+        var deferred = Invoker.Deferred;
+        Invoker.Deferred = null;
+        deferred.OnComplete(deferred);
+        var replacement = peer.Current;
+        replacement.SendCall("new-call", "new result");
+        WaitFor(() => !replacement.Results.IsEmpty, "call on replacement");
+        Assert(replacement.Results.TryDequeue(out var result) && result["id"].AsString == "new-call",
+            "retired call completion reached replacement bridge");
+    }
+
+    static void DetachQueued(BridgePeer peer)
+    {
+        // #37: the bridge stops waiting for a call that is still in Unity's main-thread queue.
+        // The ack must not need a main-thread tick (the main thread may be the reason for the
+        // timeout), and the aborted call must never be invoked.
+        var connection = peer.Current;
+        int updates = EditorApplication.UpdateCount;
+        connection.SendCall("detach-queued", "never");
+        Assert(SpinWait.SpinUntil(() => ToolCallLedger.IsPending("detach-queued"), 2000), "queued call was not registered in the ledger");
+        connection.SendDetach("detach-queued", "timeout", true);
+        connection.SendDetach("detach-missing", "timeout", true);
+        Assert(SpinWait.SpinUntil(() => connection.Acks.Count >= 2, 2000), "detach was not acked without a main-thread tick");
+        Assert(EditorApplication.UpdateCount == updates, "the ack waited for an editor update");
+        Assert(connection.Acks.TryDequeue(out var ack) && ack["id"].AsString == "detach-queued" && ack["state"].AsString == "cancelled_before_start",
+            "queued call was not cancelled before start: " + ack?.ToJson());
+        Assert(connection.Acks.TryDequeue(out ack) && ack["id"].AsString == "detach-missing" && ack["state"].AsString == "unknown",
+            "an unknown id was not acked as unknown: " + ack?.ToJson());
+
+        connection.SendCall("after-detach", "ran");
+        WaitFor(() => !connection.Results.IsEmpty, "call after the detach");
+        Assert(connection.Results.TryDequeue(out var result) && result["id"].AsString == "after-detach", "aborted call produced a result");
+        Assert(!Invoker.Executed.Contains("detach-queued"), "a call aborted while queued was invoked");
+        Assert(ToolCallLedger.Lookup("after-detach", 0).Text.Contains("transport: bridge"), "bridge call missing from the ledger");
     }
 
     static void RapidReconnect(BridgePeer peer)
@@ -156,6 +264,26 @@ internal static class Program
         Assert(connection.Shutdowns.TryDequeue(out var shutdown) && shutdown["reason"].AsString == "editor_quit",
             "quit was misidentified as a domain reload");
         WaitForTimerStop();
+    }
+
+    static void ExplicitTickWhileStopped()
+    {
+        // #39: PumpEditorUpdates signals ticks on its own timer, also when the 200 ms wakeup is
+        // stopped (MCP disabled, in-editor chat). Runs after Reload, so the wakeup timer is off.
+        WaitForTimerStop();
+        int workerSignals = EditorApplication.WorkerSignalCount;
+        int updates = EditorApplication.UpdateCount;
+        string error = "not called";
+        bool ok = System.Threading.Tasks.Task.Run(() => MCPMainThreadWakeup.TrySignalTick(out error)).Result;
+        Assert(ok, "TrySignalTick failed on a worker thread: " + error);
+        Assert(error == null, "a successful TrySignalTick reported an error: " + error);
+        Assert(EditorApplication.WorkerSignalCount == workerSignals + 1, "TrySignalTick did not signal from the worker thread");
+        Assert(EditorApplication.UpdateCount == updates, "TrySignalTick ran an update itself instead of requesting one");
+        Assert(EditorApplication.RunRequestedUpdate(1000), "the explicit signal did not request an editor update");
+        // The wakeup timer stays off: an explicit signal must not restart it.
+        int signals = EditorApplication.SignalCount;
+        Thread.Sleep(500);
+        Assert(EditorApplication.SignalCount == signals, "TrySignalTick restarted the background wakeup timer");
     }
 
     static void WaitForTimerStop()
@@ -248,8 +376,11 @@ internal sealed class BridgeConnection : IDisposable
     readonly TcpClient _socket;
     readonly StreamReader _reader;
     readonly StreamWriter _writer;
+    JNode _status;
+    public JNode Status => Volatile.Read(ref _status);
     public readonly ConcurrentQueue<JNode> Results = new ConcurrentQueue<JNode>();
     public readonly ConcurrentQueue<JNode> Shutdowns = new ConcurrentQueue<JNode>();
+    public readonly ConcurrentQueue<JNode> Acks = new ConcurrentQueue<JNode>();
     public int UnityPid { get; private set; }
 
     public BridgeConnection(TcpClient socket)
@@ -266,20 +397,25 @@ internal sealed class BridgeConnection : IDisposable
         if (hello["type"].AsString != "hello" || hello["token"].AsString != "test-token")
             throw new IOException("invalid test handshake");
         UnityPid = hello["unityPid"].AsInt;
-        _writer.WriteLine("{\"type\":\"hello_ack\",\"ok\":true}");
+        _writer.WriteLine("{\"type\":\"hello_ack\",\"ok\":true,\"unityStatus\":true}");
         return true;
     }
     public void SendCall(string id, string value) => _writer.WriteLine(JNode.Obj(
         ("type", JNode.Str("call")), ("id", JNode.Str(id)), ("tool", JNode.Str("ReadOnlyTestTool")),
         ("args", JNode.Obj(("value", JNode.Str(value))))).ToJson());
+    public void SendDetach(string id, string reason, bool abortIfQueued) => _writer.WriteLine(JNode.Obj(
+        ("type", JNode.Str("detach")), ("id", JNode.Str(id)), ("reason", JNode.Str(reason)), ("abortIfQueued", JNode.Bool(abortIfQueued))).ToJson());
     public void ReadResults()
     {
         string line;
         while ((line = _reader.ReadLine()) != null)
         {
             var result = JNode.Parse(line);
-            if (result["type"].AsString == "result" || result["type"].AsString == "error") Results.Enqueue(result);
-            else if (result["type"].AsString == "shutdown") Shutdowns.Enqueue(result);
+            string type = result["type"].AsString;
+            if (type == "result" || type == "error") Results.Enqueue(result);
+            else if (type == "unity_status") Volatile.Write(ref _status, result);
+            else if (type == "detach_ack") Acks.Enqueue(result);
+            else if (type == "shutdown") Shutdowns.Enqueue(result);
         }
     }
     public void Dispose() => _socket.Dispose();

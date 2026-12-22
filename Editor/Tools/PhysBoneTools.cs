@@ -754,7 +754,7 @@ namespace AjisaiFlow.UnityAgent.Editor.Tools
         // ================================================================
 
         [AgentTool("Set exclusion transforms for a VRCPhysBone. exclusionNames: comma-separated list of GameObjects to exclude from PhysBone influence. Pass empty string to clear all exclusions.")]
-        public static string SetVRCPhysBoneExclusions(string goName, string exclusionNames)
+        public static string SetVRCPhysBoneExclusions(string goName, [AllowEmptyString] string exclusionNames)
         {
             var pbType = FindType(PhysBoneTypeName);
             if (pbType == null) return "Error: VRChat SDK not found.";

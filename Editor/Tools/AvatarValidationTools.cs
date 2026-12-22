@@ -7,6 +7,7 @@ using System.Linq;
 using System.Text;
 
 using AjisaiFlow.UnityAgent.SDK;
+using AjisaiFlow.UnityAgent.Editor.MCP;
 
 namespace AjisaiFlow.UnityAgent.Editor.Tools
 {
@@ -119,9 +120,8 @@ namespace AjisaiFlow.UnityAgent.Editor.Tools
                         var synced = param.FindPropertyRelative("networkSynced");
                         if (synced != null && synced.boolValue)
                         {
-                            var valueType = param.FindPropertyRelative("valueType");
-                            if (valueType != null)
-                                totalBits += valueType.intValue == 2 ? 1 : 8; // Bool=1, Int/Float=8
+                            // Bool=1, Int/Float=SDK Bit Width (8 without it) — same count as CheckParameterBudget.
+                            totalBits += ParameterBudgetReader.BitCost(param);
                         }
                     }
 
@@ -370,85 +370,139 @@ namespace AjisaiFlow.UnityAgent.Editor.Tools
 
         // ========== 3. CheckParameterBudget ==========
 
-        [AgentTool("Parameter bit budget analysis. Shows each synced parameter with bit cost and total usage vs 256 limit.")]
-        public static string CheckParameterBudget(string avatarRootName)
+        [AgentTool("Parameter bit budget analysis against the 256-bit synced limit. Lists each synced parameter with type, Bit Width, bit cost and origin, then the total and % of 256. " +
+                   "Int/Float cost their VRChat SDK Bit Width (SDK 3.10.6+, 2-8 bits; 8 on SDKs without Bit Width), Bool costs 1, local (unsynced) parameters cost 0. " +
+                   "source: 'asset' (default) reads only the VRCExpressionParameters asset; parameters added at build time by Modular Avatar/VRCFury/NDMF are NOT included, so check them with source='ndmf' or ListNDMFParameters. " +
+                   "'ndmf' adds the synced parameters reported by NDMF ParameterInfo without baking (a name already in the asset counts once) and prints 'asset X / ndmf Y'. " +
+                   "'baked' runs a full NDMF manual bake on a temporary copy, counts the baked Expression Parameters, then deletes the copy and its generated assets; the original avatar is not modified. " +
+                   "'baked' takes as long as TriggerNDMFManualBake (tens of seconds; a heavy avatar can exceed the MCP call limit, so call it through RunEditorScriptAsync + GetJobResult). " +
+                   "'baked' writes and deletes assets like TriggerNDMFManualBake, so it runs only when MCPServerExposeRisk is Dangerous, and not in Play Mode. " +
+                   "VRCFury parameters are added outside NDMF and are not counted by 'ndmf' or 'baked'.")]
+        public static string CheckParameterBudget(string avatarRootName, string source = "asset")
         {
+            string mode = (source ?? "asset").Trim().ToLowerInvariant();
+            if (mode.Length == 0) mode = "asset";
+            if (mode != "asset" && mode != "ndmf" && mode != "baked")
+                return $"Error: unknown source '{source}'. Use asset | ndmf | baked.";
+
+            // 'baked' does TriggerNDMFManualBake's work (NDMF plugins run, assets under
+            // Assets/ZZZ_GeneratedAssets are written and deleted, dirty assets are saved), so it
+            // needs that tool's risk level even though the tool name reads as read-only.
+            if (mode == "baked" && (int)AgentSettings.MCPServerExposeRisk < (int)ToolRisk.Dangerous)
+            {
+                return "Error: source='baked' runs a full NDMF bake that writes and deletes assets (the same work as TriggerNDMFManualBake), " +
+                       $"so it needs risk level {ToolRisk.Dangerous}; the MCP expose limit is {AgentSettings.MCPServerExposeRisk}. " +
+                       "Use source='ndmf' for an estimate without baking.\n" +
+                       MCPRiskLimit.HowToRaise(ToolRisk.Dangerous);
+            }
+
             var descriptor = FindDescriptor(avatarRootName, out string err);
             if (descriptor == null) return err;
 
-            var dso = new SerializedObject(descriptor);
-            var exprParamsProp = dso.FindProperty("expressionParameters");
-            if (exprParamsProp == null || exprParamsProp.objectReferenceValue == null)
+            var root = descriptor.gameObject;
+            var asset = ParameterBudgetReader.GetExpressionParametersAsset(descriptor);
+            if (asset == null && mode == "asset")
                 return $"Error: No ExpressionParameters assigned on '{avatarRootName}'.";
 
-            var paramsSo = new SerializedObject(exprParamsProp.objectReferenceValue);
-            var parameters = paramsSo.FindProperty("parameters");
-            if (parameters == null || !parameters.isArray)
-                return "Error: Could not read parameters array.";
-
-            var sb = new StringBuilder();
-            sb.AppendLine($"Parameter Budget for '{avatarRootName}':");
-            sb.AppendLine();
-            sb.AppendLine("  Synced Parameters:");
-
-            int totalBits = 0;
-            int syncedCount = 0;
-            int localCount = 0;
-
-            for (int i = 0; i < parameters.arraySize; i++)
+            int assetLocal = 0;
+            List<ParameterBudget.Entry> assetEntries;
+            if (asset != null)
             {
-                var param = parameters.GetArrayElementAtIndex(i);
-                var paramName = param.FindPropertyRelative("name")?.stringValue;
-                if (string.IsNullOrEmpty(paramName)) continue;
+                assetEntries = ParameterBudgetReader.ReadExpressionParameters(asset, "asset", out assetLocal);
+                if (assetEntries == null)
+                    return "Error: Could not read parameters array.";
+            }
+            else
+            {
+                assetEntries = new List<ParameterBudget.Entry>();
+            }
+            int assetBits = ParameterBudget.TotalSyncedBits(assetEntries);
+            bool ndmfAvailable = NDMFTools.IsNDMFAvailable();
 
-                var valueType = param.FindPropertyRelative("valueType");
-                var synced = param.FindPropertyRelative("networkSynced");
-                var saved = param.FindPropertyRelative("saved");
+            List<ParameterBudget.Entry> counted = assetEntries;
+            int localCount = assetLocal;
+            var notCounted = new List<string>();
+            var conflicts = new List<string>();
+            var bakeInfo = new List<string>();
+            var notes = new List<string>();
+            (string, int)[] comparison = null;
 
-                string typeStr = "?";
-                int cost = 0;
-                if (valueType != null)
+            if (mode == "ndmf")
+            {
+                if (!ndmfAvailable)
+                    return "Error: source='ndmf' needs NDMF (nadena.dev.ndmf.ParameterInfo). Use source='asset'.";
+                if (!ParameterBudgetReader.TryReadNdmfAdditions(root, out var additions, out var buildView, out notCounted, out string ndmfErr))
+                    return ndmfErr;
+                counted = ParameterBudget.MergeByName(ParameterBudget.ApplyBuildView(assetEntries, buildView, conflicts), additions, conflicts);
+                localCount = counted.Count(e => !e.Synced);
+                comparison = new[] { ("asset", assetBits), ("ndmf", ParameterBudget.TotalSyncedBits(counted)) };
+            }
+            else if (mode == "baked")
+            {
+                if (!ParameterBudgetReader.TryBakeAndRead(root, out var baked, out localCount, out bakeInfo, out string bakeErr))
+                    return bakeErr + (bakeInfo.Count > 0 ? "\n" + string.Join("\n", bakeInfo) : "");
+
+                // The ParameterInfo read costs no extra bake: it names the component that adds each
+                // parameter and gives the 'ndmf' estimate for the comparison line.
+                List<ParameterBudget.Entry> additions = null, buildView = null;
+                bool ndmfRead = ndmfAvailable
+                    && ParameterBudgetReader.TryReadNdmfAdditions(root, out additions, out buildView, out _, out _);
+
+                ParameterBudget.AssignBakedOrigins(baked, assetEntries, ndmfRead ? additions : null);
+                counted = baked;
+                int bakedBits = ParameterBudget.TotalSyncedBits(baked);
+
+                if (ndmfRead)
                 {
-                    switch (valueType.intValue)
-                    {
-                        case 0: typeStr = "Int"; cost = 8; break;
-                        case 1: typeStr = "Float"; cost = 8; break;
-                        case 2: typeStr = "Bool"; cost = 1; break;
-                    }
-                }
-
-                bool isSynced = synced != null && synced.boolValue;
-                bool isSaved = saved != null && saved.boolValue;
-
-                if (isSynced)
-                {
-                    totalBits += cost;
-                    syncedCount++;
-                    sb.AppendLine($"    {paramName} ({typeStr}) = {cost}bit {(isSaved ? "[Saved]" : "")}");
+                    int ndmfBits = ParameterBudget.TotalSyncedBits(
+                        ParameterBudget.MergeByName(ParameterBudget.ApplyBuildView(assetEntries, buildView, null), additions, null));
+                    comparison = new[] { ("asset", assetBits), ("ndmf", ndmfBits), ("baked", bakedBits) };
                 }
                 else
                 {
-                    localCount++;
+                    comparison = new[] { ("asset", assetBits), ("baked", bakedBits) };
                 }
             }
+
+            if (mode != "asset" && ParameterBudgetReader.HasVrcFuryComponents(root))
+                notes.Add("  [Note] VRCFury components found: VRCFury adds its parameters outside NDMF, so they are not included here; confirm with a VRChat SDK build when near 256.");
+
+            var synced = counted.Where(e => e.Synced).ToList();
+            int totalBits = ParameterBudget.TotalSyncedBits(synced);
+
+            var sb = new StringBuilder();
+            sb.AppendLine($"Parameter Budget for '{avatarRootName}' (source={mode}):");
+            sb.AppendLine();
+            if (asset == null)
+                sb.AppendLine("  No ExpressionParameters asset assigned (build tools may create one).");
+            sb.AppendLine($"  Synced Parameters ({synced.Count}):");
+            foreach (var e in synced)
+                sb.AppendLine("    " + ParameterBudget.FormatEntry(e));
 
             sb.AppendLine();
             if (localCount > 0)
                 sb.AppendLine($"  Local (unsynced) parameters: {localCount}");
+            if (notCounted.Count > 0)
+                sb.AppendLine($"  [ndmf] Untyped synced parameters not counted (type decided at build): {string.Join(", ", notCounted)} — use source=\"baked\".");
+            if (conflicts.Count > 0)
+                sb.AppendLine($"  [ndmf] Same-name parameters (each counted once): {string.Join("; ", conflicts)}");
+            foreach (var n in notes) sb.AppendLine(n);
             sb.AppendLine();
 
-            float usage = totalBits / 256f * 100f;
-            string bar = new string('=', Math.Min((int)(usage / 5), 20)) + new string('-', Math.Max(20 - (int)(usage / 5), 0));
-            sb.AppendLine($"  Usage: [{bar}] {totalBits}/256 bits ({usage:F1}%)");
+            sb.AppendLine(ParameterBudget.FormatUsage(totalBits));
+            sb.AppendLine(ParameterBudget.FormatStatus(totalBits));
+            sb.AppendLine(ParameterBudget.FormatRemaining(totalBits));
 
-            if (totalBits > 256)
-                sb.AppendLine("  [Error] OVER BUDGET! Reduce synced parameters.");
-            else if (usage > 90)
-                sb.AppendLine("  [Warning] Nearly full. Consider using local parameters where possible.");
-            else
-                sb.AppendLine("  [OK] Within budget.");
+            if (comparison != null)
+                sb.AppendLine("  Compare: " + ParameterBudget.FormatComparison(comparison));
+            foreach (var line in bakeInfo) sb.AppendLine(line);
 
-            sb.AppendLine($"  Remaining: {256 - totalBits} bits ({(256 - totalBits) / 8} Int/Float or {256 - totalBits} Bool parameters).");
+            if (mode == "asset")
+            {
+                sb.AppendLine(ndmfAvailable
+                    ? "  [Note] asset only: parameters added at build time (Modular Avatar, VRCFury, other NDMF tools) are not included. Check with source=\"ndmf\" or ListNDMFParameters."
+                    : "  [Note] Static asset only. NDMF is not installed, so no NDMF build-time additions exist; VRCFury additions are still not included.");
+            }
 
             return sb.ToString().TrimEnd();
         }

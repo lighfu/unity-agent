@@ -28,7 +28,7 @@ namespace AjisaiFlow.UnityAgent.Editor.Tools
 
         // ========== 1. SetupObjectToggleMA ==========
 
-        [AgentTool("Set up a non-destructive object toggle using MA components. Creates MA MenuItem + MA ObjectToggle. No animations or FX layers needed. defaultOn=true means the object is visible by default.")]
+        [AgentTool("Set up a non-destructive object toggle using MA components. Creates MA MenuInstaller + MenuItem + ObjectToggle in the root menu. No animations or FX layers needed. defaultOn=true means the object is visible by default.")]
         public static string SetupObjectToggleMA(string avatarRootName, string targetPath, string toggleName = "", bool defaultOn = true)
         {
             var err = MAAvailability.CheckOrError();
@@ -64,34 +64,22 @@ namespace AjisaiFlow.UnityAgent.Editor.Tools
                 $"トグル名: {toggleName}\n" +
                 $"デフォルト: {(defaultOn ? "ON (表示)" : "OFF (非表示)")}\n\n" +
                 "以下のMAコンポーネントを追加します:\n" +
+                "- ModularAvatarMenuInstaller (ルートメニューへの登録)\n" +
                 "- ModularAvatarMenuItem (メニュー項目)\n" +
                 "- ModularAvatarObjectToggle (オブジェクト切り替え)\n\n" +
                 "アニメーションやFXレイヤーは不要です（MAがビルド時に自動生成）。"))
                 return "Cancelled: User denied the operation.";
 
-            var sb = new StringBuilder();
-            sb.AppendLine($"Setting up MA object toggle for '{targetPath}':");
-
-            // Create holder GameObject
-            var holderName = $"Toggle_{toggleName}";
-            var holder = new GameObject(holderName);
+            var holder = new GameObject($"Toggle_{toggleName}");
             Undo.RegisterCreatedObjectUndo(holder, "Create MA Toggle Holder");
             holder.transform.SetParent(avatarRoot.transform, false);
-            sb.AppendLine($"  [1/3] Created holder GameObject '{holderName}' under avatar root.");
 
-            // Add ModularAvatarMenuItem (Toggle)
+            MAComponentFactory.AddMenuInstaller(holder);
             MAComponentFactory.AddMenuItemToggle(holder, isDefault: defaultOn);
-            sb.AppendLine($"  [2/3] Added ModularAvatarMenuItem (Toggle, default={defaultOn}, synced, saved).");
+            MAComponentFactory.AddObjectToggle(holder, new List<(GameObject, bool)> { (target.gameObject, true) });
 
-            // Add ModularAvatarObjectToggle
-            MAComponentFactory.AddObjectToggle(holder, new List<(GameObject, bool)>
-            {
-                (target.gameObject, true)
-            });
-            sb.AppendLine($"  [3/3] Added ModularAvatarObjectToggle (target='{targetPath}', Active=true).");
-
-            sb.AppendLine($"\nDone! '{target.name}' can now be toggled from Expression Menu (non-destructive, MA-powered).");
-            return sb.ToString().TrimEnd();
+            return $"Done! '{targetPath}' can now be toggled from the root Expression Menu " +
+                $"(holder='{holder.name}', default={defaultOn}, synced, saved).";
         }
 
         // ========== 2. AddMenuItem ==========
@@ -113,14 +101,12 @@ namespace AjisaiFlow.UnityAgent.Editor.Tools
             if (!string.IsNullOrEmpty(iconPath) && icon == null)
                 return $"Error: Icon texture not found at '{iconPath}'.";
 
-            var comp = MAComponentFactory.AddMenuItem(go, type,
-                string.IsNullOrEmpty(paramName) ? null : paramName,
-                value, synced, saved, isDefault, icon);
+            var effectiveParam = string.IsNullOrEmpty(paramName) ? go.name : paramName;
+            var comp = MAComponentFactory.AddMenuItem(go, type, effectiveParam, value, synced, saved, isDefault, icon);
 
             if (comp == null)
                 return $"Error: Invalid type '{type}'. Valid types: Toggle, Button, SubMenu, RadialPuppet.";
 
-            var effectiveParam = string.IsNullOrEmpty(paramName) ? go.name : paramName;
             return $"Success: Added ModularAvatarMenuItem to '{goName}' (type={type}, param='{effectiveParam}', value={value}, default={isDefault}, synced={synced}, saved={saved}{(icon != null ? $", icon='{iconPath}'" : "")}).";
         }
 

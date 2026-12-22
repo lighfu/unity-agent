@@ -46,12 +46,24 @@ Verify the configuration is correct:
 If not authenticated, open the Control Panel with `OpenVRChatSdkControlPanel` and ask the user to log in.
 
 ### 5. Build & Publish
-Upload directly with the upload tool. Visibility defaults to **private**:
+For private multiplayer testing use `UploadPrivateVRChatAvatar` with the private avatar upload switch enabled by the user in MCP Settings. New avatars need an unlinked root, contentName and thumbnailPath. Only update an owned private test avatar with its matching expectedAvatarId. The user can authorize automatic SDK copyright confirmation in MCP Settings. Approval persists across restarts for the same project, account and agreement. Never enable it for them. If a dialog remains, ask the user to answer it. Poll the same job reader below.
+
+The general upload tool requires Dangerous. Private uploads also require the switch. Existing avatars retain their visibility by default:
 ```
 <tool name="UploadVRChatAvatar">
 <arg name="avatarRootName">avatarRootName</arg>
 </tool>
 ```
+It returns a `jobId` at once; the build and upload take minutes. Poll the job until it reports `succeeded`, `failed` or `lost`:
+```
+<tool name="GetVRChatAvatarUploadResult">
+<arg name="jobId">avatarupload-xxxxxxxx</arg>
+<arg name="waitSeconds">50</arg>
+</tool>
+```
+- One call waits at most 50 s. Call it again until the state is `succeeded`, `failed` or `lost`; every other state (`starting`, `building`, `uploading`, `running`, `finishing`, `cancelling`) means the upload is still going.
+- `lost` means a domain reload interrupted the upload, so the avatar may or may not be on VRChat. Check `ListVRChatUploadedContent` / `GetVRChatContentInfo` before uploading again.
+- Never re-run `UploadVRChatAvatar` after a timeout or an unclear answer. Check the job (or `GetVRChatContentInfo` / `ListVRChatUploadedContent`) first; while an upload runs, `UploadVRChatAvatar` only returns the running `jobId`.
 - NEW avatars (no blueprint ID) also require `contentName` and `thumbnailPath`.
 - `visibility=public` is only allowed after the user explicitly approved it — ask with `AskUser` first, then pass `confirmPublic=true`. A native confirmation dialog is shown to the user as a final gate.
 - The SDK may show its copyright-agreement dialog once per session; the user must answer it.

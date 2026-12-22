@@ -1258,15 +1258,10 @@ Get the FX AnimatorController asset path.
 <tool name=""AddAnimatorLayer"">
 <arg name=""controllerPath"">fxControllerPath</arg>
 <arg name=""layerName"">Toggle_toggleName</arg>
-</tool>
-```
-```
-<tool name=""SetAnimatorLayerWeight"">
-<arg name=""controllerPath"">fxControllerPath</arg>
-<arg name=""layerIndex"">layerIndex</arg>
 <arg name=""weight"">1.0</arg>
 </tool>
 ```
+The result reports the new layer's index (use it as layerIndex below) and its weight. The weight must be 1.0; a layer with weight 0 has no effect (fix it with SetAnimatorLayerWeight).
 
 ### Step 6: Add States
 ```
@@ -2620,7 +2615,8 @@ Fix method: See ReadSkill('avatar-optimization').
 <arg name=""avatarRootName"">avatarRootName</arg>
 </tool>
 ```
-→ Sync parameter bit consumption. Exceeding 256 bits is an error.
+→ Sync parameter bit consumption (Int/Float use their SDK Bit Width). Exceeding 256 bits is an error.
+The default (source=""asset"") reads only the Expression Parameters asset. Add <arg name=""source"">ndmf</arg> to include parameters Modular Avatar/NDMF add at build time, or <arg name=""source"">baked</arg> to count the result of an NDMF bake (slow; the original avatar is not modified; it writes and deletes generated assets, so it needs MCPServerExposeRisk = Dangerous and does not run in Play Mode).
 
 Solutions:
 - Remove unnecessary parameters:
@@ -2630,6 +2626,7 @@ Solutions:
 </tool>
 - Change to synced=false (local only)
 - Change Int→Bool (save 8bit→1bit)
+- Lower the Bit Width of Int/Float parameters (VRChat SDK 3.10.6+, 2-8 bits)
 
 ### PhysBone Issues
 ```
@@ -2788,6 +2785,20 @@ Add colliders to prevent penetration through the body:
 </tool>
 ```
 Check ranks for PhysBones, PB Transforms, PB Colliders, and PB Collision Checks.
+
+## Live grab tests (Unity Play Mode, VRChat SDK)
+
+Use a stationary avatar with an initialized, grabbable PhysBone. Pass the component object's
+unique name or hierarchy path as goName. componentIndex starts at 0. boneIndex defaults to
+the deepest simulated segment. Keep only one grab or test active.
+
+- Manual: GrabVRCPhysBone(goName), then MoveVRCPhysBoneGrab(x, y, z) in world meters
+  relative to the initial tip. Allow frames for the SDK to respond. Always ReleaseVRCPhysBone().
+- Automatic: TestVRCPhysBone(goName) pulls 5 cm along world X for 0.5 s, releases and observes
+  for 2 s. Poll TestVRCPhysBone(action=""status"") until complete or use action=""cancel"".
+  Swing is peak-to-peak along the pull. Settling requires staying within 2 mm of the starting
+  world position through the end for at least 0.1 s. Avatar motion affects these readings.
+  If the SDK refuses the grab, report it and leave permissions unchanged.
 
 ## Template Inference Rules from Bone Names
 

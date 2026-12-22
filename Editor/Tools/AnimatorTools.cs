@@ -3,7 +3,9 @@ using UnityEditor;
 using UnityEditor.Animations;
 using System;
 using System.Linq;
+using System.Globalization;
 using System.Text;
+using System.Text.RegularExpressions;
 using System.Collections.Generic;
 
 using AjisaiFlow.UnityAgent.SDK;
@@ -12,91 +14,118 @@ namespace AjisaiFlow.UnityAgent.Editor.Tools
 {
     public static class AnimatorTools
     {
-        [AgentTool("Inspect an AnimatorController asset. Shows layers, parameters, states, and transitions. controllerPath is the asset path (e.g. 'Assets/...controller').")]
-        public static string InspectAnimatorController(string controllerPath)
+        [AgentTool("Inspect an AnimatorController asset. controllerPath is the asset path (e.g. 'Assets/...controller'). " +
+            "nameContains filters parameters, layers, state machines and states by case-insensitive substring. " +
+            "maxDepth limits nested state machines (0 = layer roots, -1 = all depths). " +
+            "fields selects comma-separated parameters, layers, states, motion, transitions. Empty includes all fields.")]
+        public static string InspectAnimatorController(string controllerPath, string nameContains = "", int maxDepth = 0, string fields = "")
         {
+            if (maxDepth < -1) return "Error: maxDepth must be -1 (all depths) or non-negative.";
+            var knownFields = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+                { "parameters", "layers", "states", "motion", "transitions" };
+            var selected = new HashSet<string>((fields ?? "").Split(',').Select(field => field.Trim()).Where(field => field.Length != 0),
+                StringComparer.OrdinalIgnoreCase);
+            if (!selected.IsSubsetOf(knownFields)) return $"Error: fields must be selected from {string.Join(", ", knownFields)}.";
+            if (selected.Count == 0) selected = knownFields;
             var controller = AssetDatabase.LoadAssetAtPath<AnimatorController>(controllerPath);
             if (controller == null) return $"Error: AnimatorController not found at '{controllerPath}'.";
 
             var sb = new StringBuilder();
             sb.AppendLine($"AnimatorController: {controller.name}");
+            bool Matches(string name) => string.IsNullOrEmpty(nameContains) ||
+                name.IndexOf(nameContains, StringComparison.OrdinalIgnoreCase) >= 0;
 
-            // Parameters
-            var parameters = controller.parameters;
-            sb.AppendLine($"\nParameters ({parameters.Length}):");
-            foreach (var p in parameters)
+            if (selected.Contains("parameters"))
             {
-                string defaultVal = p.type switch
+                var parameters = controller.parameters.Where(p => Matches(p.name)).ToArray();
+                sb.AppendLine($"\nParameters ({parameters.Length}):");
+                foreach (var p in parameters)
                 {
-                    AnimatorControllerParameterType.Bool => p.defaultBool.ToString(),
-                    AnimatorControllerParameterType.Int => p.defaultInt.ToString(),
-                    AnimatorControllerParameterType.Float => p.defaultFloat.ToString("F2"),
-                    AnimatorControllerParameterType.Trigger => "trigger",
-                    _ => ""
-                };
-                sb.AppendLine($"  {p.name} ({p.type}) = {defaultVal}");
+                    string defaultVal = p.type switch
+                    {
+                        AnimatorControllerParameterType.Bool => p.defaultBool.ToString(),
+                        AnimatorControllerParameterType.Int => p.defaultInt.ToString(),
+                        AnimatorControllerParameterType.Float => p.defaultFloat.ToString("F2"),
+                        AnimatorControllerParameterType.Trigger => "trigger",
+                        _ => ""
+                    };
+                    sb.AppendLine($"  {p.name} ({p.type}) = {defaultVal}");
+                }
             }
 
-            // Layers
+            if (!selected.Overlaps(new[] { "layers", "states", "motion", "transitions" })) return sb.ToString().TrimEnd();
             var layers = controller.layers;
-            sb.AppendLine($"\nLayers ({layers.Length}):");
+            var matchingLayers = new List<string>();
             for (int li = 0; li < layers.Length; li++)
             {
                 var layer = layers[li];
-                sb.AppendLine($"\n  Layer[{li}]: {layer.name} (weight={layer.defaultWeight:F2}, blending={layer.blendingMode})");
+                var content = new StringBuilder();
+                bool layerMatches = Matches(layer.name);
+                bool hasContent = AppendStateMachine(content, layer.stateMachine, Matches, layerMatches, selected, maxDepth, 0);
+                if (!layerMatches && !hasContent) continue;
+                string layerInfo = selected.Contains("layers") ? $" (weight={layer.defaultWeight:F2}, blending={layer.blendingMode})" : "";
+                matchingLayers.Add($"\n  Layer[{li}]: {layer.name}{layerInfo}\n{content}");
+            }
+            sb.AppendLine($"\nLayers ({matchingLayers.Count}):");
+            foreach (var layer in matchingLayers) sb.Append(layer);
 
-                var sm = layer.stateMachine;
-                if (sm == null) continue;
+            return sb.ToString().TrimEnd();
+        }
 
-                // Default state
-                string defaultState = sm.defaultState != null ? sm.defaultState.name : "none";
-                sb.AppendLine($"    Default State: {defaultState}");
+        private static bool AppendStateMachine(StringBuilder sb, AnimatorStateMachine machine, Func<string, bool> matches,
+            bool parentMatches, HashSet<string> fields, int maxDepth, int depth)
+        {
+            if (machine == null) return false;
+            var indent = new string(' ', 4 + depth * 2);
+            bool machineMatches = parentMatches || matches(machine.name);
+            var states = machine.states.Where(state => machineMatches || matches(state.state.name)).ToArray();
+            bool hasMatch = machineMatches || states.Length > 0;
+            var children = new StringBuilder();
+            if (maxDepth < 0 || depth < maxDepth)
+                foreach (var child in machine.stateMachines)
+                    hasMatch |= AppendStateMachine(children, child.stateMachine, matches, machineMatches, fields, maxDepth, depth + 1);
+            if (!hasMatch) return false;
+            if (depth > 0) sb.AppendLine($"{indent}State Machine: {machine.name}");
 
-                // States
-                var states = sm.states;
-                sb.AppendLine($"    States ({states.Length}):");
-                foreach (var s in states)
+            bool showStateNames = fields.Overlaps(new[] { "states", "motion", "transitions" });
+            if (showStateNames && (machineMatches || states.Length > 0))
+            {
+                if (fields.Contains("states"))
                 {
-                    string motionName = s.state.motion != null ? s.state.motion.name : "none";
-                    sb.AppendLine($"      - {s.state.name} (motion={motionName})");
-
-                    // Transitions from this state
-                    foreach (var t in s.state.transitions)
-                    {
-                        string destName = t.destinationState != null ? t.destinationState.name : "Exit";
-                        string conditions = FormatConditions(t.conditions);
-                        sb.AppendLine($"        -> {destName} [{conditions}] (hasExitTime={t.hasExitTime})");
-                    }
+                    sb.AppendLine($"{indent}Default State: {(machine.defaultState != null ? machine.defaultState.name : "none")}");
+                    sb.AppendLine($"{indent}States ({states.Length}):");
                 }
-
-                // Any state transitions
-                var anyTransitions = sm.anyStateTransitions;
-                if (anyTransitions.Length > 0)
+                foreach (var state in states.Select(child => child.state))
                 {
-                    sb.AppendLine($"    AnyState Transitions ({anyTransitions.Length}):");
-                    foreach (var t in anyTransitions)
+                    string motion = fields.Contains("motion") ? $" (motion={(state.motion != null ? state.motion.name : "none")})" : "";
+                    sb.AppendLine($"{indent}  - {state.name}{motion}");
+                    if (!fields.Contains("transitions")) continue;
+                    foreach (var transition in state.transitions)
                     {
-                        string destName = t.destinationState != null ? t.destinationState.name : "Exit";
-                        string conditions = FormatConditions(t.conditions);
-                        sb.AppendLine($"      Any -> {destName} [{conditions}]");
-                    }
-                }
-
-                // Entry transitions
-                var entryTransitions = sm.entryTransitions;
-                if (entryTransitions.Length > 0)
-                {
-                    sb.AppendLine($"    Entry Transitions ({entryTransitions.Length}):");
-                    foreach (var t in entryTransitions)
-                    {
-                        string destName = t.destinationState != null ? t.destinationState.name : "?";
-                        string conditions = FormatConditions(t.conditions);
-                        sb.AppendLine($"      Entry -> {destName} [{conditions}]");
+                        string destination = transition.destinationState != null ? transition.destinationState.name : "Exit";
+                        sb.AppendLine($"{indent}    -> {destination} [{FormatConditions(transition.conditions)}] (hasExitTime={transition.hasExitTime})");
                     }
                 }
             }
-
-            return sb.ToString().TrimEnd();
+            if (fields.Contains("transitions") && machineMatches)
+            {
+                if (machine.anyStateTransitions.Length > 0)
+                    sb.AppendLine($"{indent}AnyState Transitions ({machine.anyStateTransitions.Length}):");
+                foreach (var transition in machine.anyStateTransitions)
+                {
+                    string destination = transition.destinationState != null ? transition.destinationState.name : "Exit";
+                    sb.AppendLine($"{indent}  Any -> {destination} [{FormatConditions(transition.conditions)}]");
+                }
+                if (machine.entryTransitions.Length > 0)
+                    sb.AppendLine($"{indent}Entry Transitions ({machine.entryTransitions.Length}):");
+                foreach (var transition in machine.entryTransitions)
+                {
+                    string destination = transition.destinationState != null ? transition.destinationState.name : "?";
+                    sb.AppendLine($"{indent}  Entry -> {destination} [{FormatConditions(transition.conditions)}]");
+                }
+            }
+            sb.Append(children);
+            return true;
         }
 
         [AgentTool("Create a new empty AnimatorController at the specified path (e.g. 'Assets/Animations/MyController.controller').")]
@@ -137,31 +166,15 @@ namespace AjisaiFlow.UnityAgent.Editor.Tools
                 default: return $"Error: Unknown parameter type '{type}'. Valid: bool, int, float, trigger.";
             }
 
-            Undo.RecordObject(controller, "Add Animator Parameter");
-            controller.AddParameter(name, paramType);
-
-            // Set default value if provided
+            var parameter = new AnimatorControllerParameter { name = name, type = paramType };
             if (!string.IsNullOrEmpty(defaultValue))
             {
-                var parameters = controller.parameters;
-                var param = parameters.Last();
-                switch (paramType)
-                {
-                    case AnimatorControllerParameterType.Bool:
-                        param.defaultBool = ToolUtility.ParseBool(defaultValue);
-                        break;
-                    case AnimatorControllerParameterType.Int:
-                        if (int.TryParse(defaultValue, out int intVal))
-                            param.defaultInt = intVal;
-                        break;
-                    case AnimatorControllerParameterType.Float:
-                        if (float.TryParse(defaultValue, out float floatVal))
-                            param.defaultFloat = floatVal;
-                        break;
-                }
-                controller.parameters = parameters;
+                string error = ApplyParameterDefault(parameter, defaultValue);
+                if (error != null) return error;
             }
 
+            Undo.RecordObject(controller, "Add Animator Parameter");
+            controller.AddParameter(parameter);
             EditorUtility.SetDirty(controller);
             return $"Success: Added parameter '{name}' ({type}) to controller.";
         }
@@ -198,7 +211,7 @@ namespace AjisaiFlow.UnityAgent.Editor.Tools
             return $"Success: Added state '{stateName}' to layer[{layerIndex}].";
         }
 
-        [AgentTool("Add a transition between states. fromState can be 'Any' or 'Entry'. conditions: semicolon-separated, e.g. 'IsOpen=true;Speed>0.5;MyTrigger'. Operators: =true/=false (bool), >/< (float/int), bare name (trigger). Empty = exit time transition. layerIndex defaults to 0.")]
+        [AgentTool("Add a transition between states. fromState can be 'Any' or 'Entry'. conditions: semicolon-separated, e.g. 'IsOpen=true;Speed>0.5;MyTrigger'. Operators: =true/=false (bool), >/< (float/int), bare name (trigger). Empty conditions between regular states enable Exit Time at normalized time 0.75. layerIndex defaults to 0.")]
         public static string AddAnimatorTransition(string controllerPath, string fromState, string toState, string conditions = "", int layerIndex = 0)
         {
             var controller = AssetDatabase.LoadAssetAtPath<AnimatorController>(controllerPath);
@@ -215,6 +228,9 @@ namespace AjisaiFlow.UnityAgent.Editor.Tools
             if (destStateWrapper.state == null)
                 return $"Error: Destination state '{toState}' not found in layer[{layerIndex}].";
 
+            string error = ParseConditions(conditions, controller, out var parsedConditions);
+            if (error != null) return error;
+
             Undo.RecordObject(sm, "Add Animator Transition");
 
             AnimatorStateTransition transition;
@@ -226,13 +242,7 @@ namespace AjisaiFlow.UnityAgent.Editor.Tools
             else if (fromState.Equals("Entry", StringComparison.OrdinalIgnoreCase))
             {
                 var entryTransition = sm.AddEntryTransition(destStateWrapper.state);
-                // Entry transitions have conditions but no full AnimatorStateTransition properties
-                if (!string.IsNullOrEmpty(conditions))
-                {
-                    var parsedConditions = ParseConditions(conditions, controller);
-                    foreach (var c in parsedConditions)
-                        entryTransition.AddCondition(c.mode, c.threshold, c.parameter);
-                }
+                entryTransition.conditions = parsedConditions.ToArray();
                 EditorUtility.SetDirty(controller);
                 return $"Success: Added Entry -> '{toState}' transition in layer[{layerIndex}].";
             }
@@ -246,13 +256,15 @@ namespace AjisaiFlow.UnityAgent.Editor.Tools
                 transition = srcStateWrapper.state.AddTransition(destStateWrapper.state);
             }
 
-            // Apply conditions
-            if (!string.IsNullOrEmpty(conditions))
+            if (parsedConditions.Count > 0)
             {
                 transition.hasExitTime = false;
-                var parsedConditions = ParseConditions(conditions, controller);
-                foreach (var c in parsedConditions)
-                    transition.AddCondition(c.mode, c.threshold, c.parameter);
+                transition.conditions = parsedConditions.ToArray();
+            }
+            else if (!fromState.Equals("Any", StringComparison.OrdinalIgnoreCase))
+            {
+                transition.hasExitTime = true;
+                transition.exitTime = 0.75f;
             }
 
             EditorUtility.SetDirty(controller);
@@ -330,18 +342,36 @@ namespace AjisaiFlow.UnityAgent.Editor.Tools
             return $"Success: Set layer[{layerIndex}] '{layers[layerIndex].name}' weight to {weight:F2}.";
         }
 
-        [AgentTool("Add a new layer to an AnimatorController.")]
-        public static string AddAnimatorLayer(string controllerPath, string layerName)
+        [AgentTool(@"Add a new layer to an AnimatorController.
+weight: default weight (0-1) for the new layer. Omit it to leave the weight Unity assigns (it is not changed). A layer with weight 0 has no effect on the Animator; set weight here, or change it later with SetAnimatorLayerWeight.
+The result reports the new layer's index and its actual weight. The layer name may be made unique (e.g. a duplicate name gets a suffix); the result shows the name that was used.")]
+        public static string AddAnimatorLayer(string controllerPath, string layerName, float weight = float.NaN)
         {
             var controller = AssetDatabase.LoadAssetAtPath<AnimatorController>(controllerPath);
             if (controller == null) return $"Error: AnimatorController not found at '{controllerPath}'.";
 
+            // Validate before any change so a bad weight leaves the controller untouched.
+            if (!float.IsNaN(weight) && (float.IsInfinity(weight) || weight < 0f || weight > 1f))
+                return $"Error: weight must be between 0 and 1 (got {weight}). Omit it to leave the default weight unchanged.";
+
+            // One RecordObject covers both the add and the weight write (same undo group).
             Undo.RecordObject(controller, "Add Animator Layer");
             controller.AddLayer(layerName);
 
-            EditorUtility.SetDirty(controller);
             var layers = controller.layers;
-            return $"Success: Added layer '{layerName}' (index={layers.Length - 1}) to controller.";
+            int index = layers.Length - 1;
+            if (!float.IsNaN(weight))
+            {
+                // layers is a copy; must reassign (same as SetAnimatorLayerWeight)
+                layers[index].defaultWeight = weight;
+                controller.layers = layers;
+                layers = controller.layers;
+            }
+
+            EditorUtility.SetDirty(controller);
+            // AddLayer(string) makes the name unique, so report the stored name, not layerName.
+            var added = layers[index];
+            return $"Success: Added layer '{added.name}' (index={index}, weight={added.defaultWeight:F2}) to controller.";
         }
 
         [AgentTool("Remove a layer from an AnimatorController by index. Removes the layer's StateMachine, all states, and transitions. Layer 0 is the base layer and cannot be removed. Requires user confirmation.")]
@@ -537,32 +567,16 @@ namespace AjisaiFlow.UnityAgent.Editor.Tools
                 return $"Error: Parameter '{parameterName}' not found.";
 
             var p = parameters[idx];
-            string oldVal;
-            switch (p.type)
+            if (p.type == AnimatorControllerParameterType.Trigger)
+                return "Info: Trigger parameters do not have default values; nothing to set.";
+            string oldVal = p.type switch
             {
-                case AnimatorControllerParameterType.Bool:
-                    oldVal = p.defaultBool.ToString();
-                    if (!ToolUtility.TryParseBool(defaultValue, out bool boolDefault))
-                        return $"Error: Bool default must be true/false/0/1/yes/no/on/off/enabled/disabled. Got '{defaultValue}'.";
-                    p.defaultBool = boolDefault;
-                    break;
-                case AnimatorControllerParameterType.Int:
-                    oldVal = p.defaultInt.ToString();
-                    if (!int.TryParse(defaultValue, out int iVal))
-                        return $"Error: '{defaultValue}' is not a valid integer.";
-                    p.defaultInt = iVal;
-                    break;
-                case AnimatorControllerParameterType.Float:
-                    oldVal = p.defaultFloat.ToString("F3");
-                    if (!float.TryParse(defaultValue, out float fVal))
-                        return $"Error: '{defaultValue}' is not a valid float.";
-                    p.defaultFloat = fVal;
-                    break;
-                case AnimatorControllerParameterType.Trigger:
-                    return "Info: Trigger parameters do not have default values; nothing to set.";
-                default:
-                    return $"Error: Unknown parameter type {p.type}.";
-            }
+                AnimatorControllerParameterType.Bool => p.defaultBool.ToString(),
+                AnimatorControllerParameterType.Int => p.defaultInt.ToString(),
+                _ => p.defaultFloat.ToString("F3")
+            };
+            string error = ApplyParameterDefault(p, defaultValue);
+            if (error != null) return error;
 
             Undo.RecordObject(controller, "Set Animator Parameter Default");
             controller.parameters = parameters;
@@ -745,104 +759,77 @@ namespace AjisaiFlow.UnityAgent.Editor.Tools
             }));
         }
 
-        private struct ParsedCondition
+        private static bool TryParseFiniteFloat(string input, out float value) =>
+            float.TryParse(input, NumberStyles.Float, CultureInfo.InvariantCulture, out value)
+            && !float.IsNaN(value) && !float.IsInfinity(value);
+
+        private static string ApplyParameterDefault(AnimatorControllerParameter p, string defaultValue)
         {
-            public AnimatorConditionMode mode;
-            public float threshold;
-            public string parameter;
+            switch (p.type)
+            {
+                case AnimatorControllerParameterType.Bool:
+                    if (!ToolUtility.TryParseBool(defaultValue, out bool boolDefault))
+                        return $"Error: Bool default must be true/false/0/1/yes/no/on/off/enabled/disabled. Got '{defaultValue}'.";
+                    p.defaultBool = boolDefault;
+                    break;
+                case AnimatorControllerParameterType.Int:
+                    if (!int.TryParse(defaultValue, NumberStyles.Integer, CultureInfo.InvariantCulture, out int iVal))
+                        return $"Error: '{defaultValue}' is not a valid integer.";
+                    p.defaultInt = iVal;
+                    break;
+                case AnimatorControllerParameterType.Float:
+                    if (!TryParseFiniteFloat(defaultValue, out float fVal))
+                        return $"Error: '{defaultValue}' is not a valid float.";
+                    p.defaultFloat = fVal;
+                    break;
+                case AnimatorControllerParameterType.Trigger:
+                    return "Error: Trigger parameters do not have default values.";
+                default:
+                    return $"Error: Unknown parameter type {p.type}.";
+            }
+            return null;
         }
 
-        private static List<ParsedCondition> ParseConditions(string conditions, AnimatorController controller)
+        private static string ParseConditions(string conditions, AnimatorController controller, out List<AnimatorCondition> result)
         {
-            var result = new List<ParsedCondition>();
-            var parts = conditions.Split(';');
-
-            foreach (var part in parts)
+            result = new List<AnimatorCondition>();
+            if (string.IsNullOrWhiteSpace(conditions)) return null;
+            var parameters = controller.parameters;
+            foreach (string part in conditions.Split(';'))
             {
-                string p = part.Trim();
-                if (string.IsNullOrEmpty(p)) continue;
+                string text = part.Trim();
+                if (text.Length == 0) continue;
+                if (parameters.Any(p => p.name == text && p.type == AnimatorControllerParameterType.Trigger))
+                {
+                    result.Add(new AnimatorCondition { parameter = text, mode = AnimatorConditionMode.If });
+                    continue;
+                }
 
-                var cond = new ParsedCondition();
-
-                // Try operators in order of specificity
-                if (TryParseCondition(p, "!=", out cond.parameter, out float val1))
+                var match = Regex.Match(text, @"^([^<>=]+?)(!=|==|>=|<=|>|<|=)(.+)$");
+                string name = match.Groups[1].Value.Trim();
+                string op = match.Groups[2].Value;
+                string value = match.Groups[3].Value;
+                var condition = new AnimatorCondition { parameter = name };
+                if (op == "=" && ToolUtility.TryParseBool(value, out bool flag))
+                    condition.mode = flag ? AnimatorConditionMode.If : AnimatorConditionMode.IfNot;
+                else if (op != "=" && TryParseFiniteFloat(value, out float number))
                 {
-                    cond.mode = AnimatorConditionMode.NotEqual;
-                    cond.threshold = val1;
-                }
-                else if (TryParseCondition(p, "==", out cond.parameter, out float val2))
-                {
-                    cond.mode = AnimatorConditionMode.Equals;
-                    cond.threshold = val2;
-                }
-                else if (TryParseCondition(p, ">=", out cond.parameter, out float val3))
-                {
-                    // Approximate >= with >
-                    cond.mode = AnimatorConditionMode.Greater;
-                    cond.threshold = val3 - 0.001f;
-                }
-                else if (TryParseCondition(p, "<=", out cond.parameter, out float val4))
-                {
-                    // Approximate <= with <
-                    cond.mode = AnimatorConditionMode.Less;
-                    cond.threshold = val4 + 0.001f;
-                }
-                else if (TryParseCondition(p, ">", out cond.parameter, out float val5))
-                {
-                    cond.mode = AnimatorConditionMode.Greater;
-                    cond.threshold = val5;
-                }
-                else if (TryParseCondition(p, "<", out cond.parameter, out float val6))
-                {
-                    cond.mode = AnimatorConditionMode.Less;
-                    cond.threshold = val6;
-                }
-                else if (TryParseBoolCondition(p, out cond.parameter, out bool boolVal))
-                {
-                    cond.mode = boolVal ? AnimatorConditionMode.If : AnimatorConditionMode.IfNot;
-                    cond.threshold = 0;
+                    condition.mode = op switch
+                    {
+                        "!=" => AnimatorConditionMode.NotEqual,
+                        "==" => AnimatorConditionMode.Equals,
+                        ">" or ">=" => AnimatorConditionMode.Greater,
+                        _ => AnimatorConditionMode.Less
+                    };
+                    // Unity only provides strict inequalities.
+                    condition.threshold = op == ">=" ? number - 0.001f : op == "<=" ? number + 0.001f : number;
                 }
                 else
-                {
-                    // Assume it's a trigger name
-                    cond.parameter = p;
-                    cond.mode = AnimatorConditionMode.If;
-                    cond.threshold = 0;
-                }
+                    return $"Error: Cannot parse condition '{text}'. Expected a comparison or an existing Trigger name.";
 
-                result.Add(cond);
+                result.Add(condition);
             }
-
-            return result;
-        }
-
-        private static bool TryParseCondition(string input, string op, out string paramName, out float value)
-        {
-            int idx = input.IndexOf(op);
-            if (idx > 0)
-            {
-                paramName = input.Substring(0, idx).Trim();
-                string valStr = input.Substring(idx + op.Length).Trim();
-                if (float.TryParse(valStr, out value))
-                    return true;
-            }
-            paramName = "";
-            value = 0;
-            return false;
-        }
-
-        private static bool TryParseBoolCondition(string input, out string paramName, out bool value)
-        {
-            int idx = input.IndexOf('=');
-            if (idx > 0)
-            {
-                paramName = input.Substring(0, idx).Trim();
-                if (ToolUtility.TryParseBool(input.Substring(idx + 1), out value))
-                    return true;
-            }
-            paramName = "";
-            value = false;
-            return false;
+            return result.Count == 0 ? $"Error: Cannot parse conditions '{conditions}'." : null;
         }
     }
 }

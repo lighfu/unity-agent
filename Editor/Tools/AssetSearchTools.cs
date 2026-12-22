@@ -48,16 +48,19 @@ extensions: ';' separated file extensions to scan. Empty = the standard text-ser
   (.unity .prefab .mat .controller .overrideController .anim .asset .playable .mask .preset .meta ...).
 limit: maximum referencing assets to report per target (default 200). This source limit remains
 separate from shared result paging: ReadUnityToolResultPage reads only the already reported results.
-timeoutSeconds: give up after this long and return PARTIAL results, clearly marked (default 60,
-  clamped to 110 — the scan blocks the editor's main thread and the MCP transport quits at 120 s).
+timeoutSeconds: give up after this long and return PARTIAL results, clearly marked (default 45,
+  max 50 — the scan blocks the main thread and MCP clients abandon a call at ~60 s). It bounds the
+  file listing plus the scan. A capped value is reported on a 'note:' line. The scan cannot resume:
+  a repeat call starts over, so narrow it instead of calling again.
 includePackages: also scan Packages/ (default false — package assets rarely reference project assets).
 
 Assets/ and ProjectSettings/ are always scanned. ProjectSettings matters because Always Included
 Shaders and the preloaded-assets list live only there, and .meta matters because FBX importers
 remap materials through externalObjects.
 
-Cost: including .meta roughly triples the file count. On a ~10 GB project expect ~45 s for a whole
--project scan. Narrow it with searchInFolder, or drop '.meta' from extensions, when that matters.
+Cost: including .meta roughly triples the file count. On a ~10 GB project a whole-project scan takes
+~45 s, close to the 50 s cap, so it may come back partial. Prefer searchInFolder there, or drop
+'.meta' from extensions.
 
 Scans text-serialized assets for the target GUID. On a multi-gigabyte project this is I/O bound;
 the scan runs in parallel and reports exactly how much it covered. A partial result is never
@@ -68,18 +71,23 @@ presented as complete — if it timed out or skipped files, deleting on that bas
             string searchInFolder = "",
             string extensions = "",
             int limit = 200,
-            int timeoutSeconds = 60,
+            int timeoutSeconds = 45,
             bool includePackages = false)
         {
             if (string.IsNullOrWhiteSpace(assetPath))
                 return "Error: assetPath is required.";
             if (limit <= 0) limit = 200;
-            if (timeoutSeconds <= 0) timeoutSeconds = 60;
+            if (timeoutSeconds <= 0) timeoutSeconds = 45;
             // The scan runs synchronously on the main thread, so this value is how long the whole
-            // editor freezes. Cap it at the transport's own deadline — a longer scan cannot report
-            // anything back, it can only wedge the editor past the point where the caller is
-            // still listening (and, with the watchdog, make every parallel agent bounce too).
-            if (timeoutSeconds > EditorStateTools.MaxToolSeconds) timeoutSeconds = EditorStateTools.MaxToolSeconds;
+            // editor freezes. Cap it below the point where the MCP client stops listening (#33) — a
+            // longer scan cannot report anything back, it can only wedge the editor after the caller
+            // has given up (and, with the watchdog, make every parallel agent bounce too).
+            timeoutSeconds = EditorStateTools.ClampClientWait(timeoutSeconds, "timeoutSeconds",
+                "The scan cannot resume, so a repeat call starts over: narrow it with searchInFolder, or drop '.meta' from extensions.",
+                out string timeoutNote);
+            // Started before the file listing, so timeoutSeconds bounds listing plus scan: on a huge
+            // project the enumeration alone takes seconds on top of the scan.
+            var clock = System.Diagnostics.Stopwatch.StartNew();
 
             bool isFolder = AssetDatabase.IsValidFolder(assetPath);
             var targets = new Dictionary<string, string>(StringComparer.Ordinal); // guid -> path
@@ -145,14 +153,18 @@ presented as complete — if it timed out or skipped files, deleting on that bas
 
             // Enumerate first so the parallel pass has a fixed work list and an accurate total.
             var candidates = new List<string>();
+            bool listingCut = false;
             foreach (string root in searchRoots)
             {
+                if (listingCut) break;
                 IEnumerable<string> files;
                 try { files = Directory.EnumerateFiles(root, "*.*", SearchOption.AllDirectories); }
                 catch (Exception ex) { return $"Error: cannot enumerate '{root}': {ex.Message}"; }
 
                 foreach (string file in files)
                 {
+                    // The listing shares the time budget; stop here rather than run past it.
+                    if (clock.Elapsed.TotalSeconds > timeoutSeconds) { listingCut = true; break; }
                     if (!exts.Contains(Path.GetExtension(file))) continue;
                     // The target is not its own referrer; drop it here so the scanned/total
                     // counts match instead of looking like a file was silently missed.
@@ -165,8 +177,7 @@ presented as complete — if it timed out or skipped files, deleting on that bas
             int scanned = 0, skipped = 0, oversized = 0;
             long bytesRead = 0;
 
-            var deadline = System.Diagnostics.Stopwatch.StartNew();
-            bool timedOut = false;
+            bool timedOut = listingCut;
 
             var options = new System.Threading.Tasks.ParallelOptions
             {
@@ -175,7 +186,7 @@ presented as complete — if it timed out or skipped files, deleting on that bas
 
             System.Threading.Tasks.Parallel.ForEach(candidates, options, (file, state) =>
             {
-                if (deadline.Elapsed.TotalSeconds > timeoutSeconds)
+                if (clock.Elapsed.TotalSeconds > timeoutSeconds)
                 {
                     timedOut = true;
                     state.Stop();
@@ -208,12 +219,13 @@ presented as complete — if it timed out or skipped files, deleting on that bas
                     hits.GetOrAdd(guid, _ => new System.Collections.Concurrent.ConcurrentBag<string>()).Add(rel);
             });
 
-            deadline.Stop();
+            clock.Stop();
 
             var sb = new StringBuilder();
+            if (timeoutNote != null) sb.AppendLine(timeoutNote);
             sb.AppendLine($"References to: {assetPath}{(isFolder ? $"  (folder, {targets.Count} assets)" : "")}");
-            sb.AppendLine($"Scanned {scanned:N0} of {candidates.Count:N0} candidate assets " +
-                          $"({bytesRead / 1024.0 / 1024.0:F0} MB) in {deadline.Elapsed.TotalSeconds:F1}s");
+            sb.AppendLine($"Scanned {scanned:N0} of {candidates.Count:N0}{(listingCut ? "+" : "")} candidate assets " +
+                          $"({bytesRead / 1024.0 / 1024.0:F0} MB) in {clock.Elapsed.TotalSeconds:F1}s (listing + scan)");
             if (oversized > 0) sb.AppendLine($"  {oversized} file(s) skipped as larger than {MaxScanFileBytes / 1024 / 1024} MB.");
             if (skipped > 0) sb.AppendLine($"  {skipped} file(s) unreadable.");
 
@@ -238,8 +250,10 @@ presented as complete — if it timed out or skipped files, deleting on that bas
 
             if (timedOut)
             {
-                sb.AppendLine($"  TIMED OUT after {timeoutSeconds}s — {candidates.Count - scanned:N0} assets were NOT scanned.");
-                sb.AppendLine("  Narrow the scan with searchInFolder, or raise timeoutSeconds.");
+                sb.AppendLine(listingCut
+                    ? $"  TIMED OUT after {timeoutSeconds}s while still listing files — the file list is incomplete, so an unknown number of assets were NOT scanned."
+                    : $"  TIMED OUT after {timeoutSeconds}s — {candidates.Count - scanned:N0} assets were NOT scanned.");
+                sb.AppendLine("  Narrow the scan with searchInFolder, or raise timeoutSeconds (max 50). A repeat call starts the scan over.");
             }
 
             // ForceBinary genuinely defeats the scan. Mixed is Unity's default and is

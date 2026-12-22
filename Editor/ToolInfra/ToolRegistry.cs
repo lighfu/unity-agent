@@ -9,6 +9,21 @@ namespace AjisaiFlow.UnityAgent.Editor
 {
     public static class ToolRegistry
     {
+        /// <summary>
+        /// ToolInfo.resolvedRisk がどこから決まったか。リスク上限で拒否するときのエラー文に出す。
+        /// </summary>
+        public enum ToolRiskOrigin
+        {
+            /// <summary>名前のプレフィックスにも当たらず、既定の Caution になった。</summary>
+            Default = 0,
+            /// <summary>内蔵ツールの属性が Safe / Dangerous を指定した、または RiskExplicit で Caution を指定した。</summary>
+            Explicit,
+            /// <summary>内蔵ツールのメソッド名プレフィックス (ClassifyByMethodName) で決まった。</summary>
+            NamePrefix,
+            /// <summary>外部アセンブリのツールで、属性の値をそのまま使った。</summary>
+            External,
+        }
+
         public struct ToolInfo
         {
             public MethodInfo method;
@@ -16,6 +31,10 @@ namespace AjisaiFlow.UnityAgent.Editor
             public bool isExternal;
             public string assemblyName;
             public ToolRisk resolvedRisk;
+            /// <summary>resolvedRisk の出どころ。</summary>
+            public ToolRiskOrigin riskOrigin;
+            /// <summary>riskOrigin が NamePrefix のときだけ、当たったプレフィックス (例: "Run")。それ以外は null。</summary>
+            public string riskPrefix;
         }
 
         private static List<ToolInfo> _cache;
@@ -63,7 +82,7 @@ namespace AjisaiFlow.UnityAgent.Editor
                         var attr = GetAgentToolAttribute(method);
                         if (attr == null) continue;
 
-                        var risk = ResolveRisk(attr, method.Name, isExternal);
+                        var risk = ResolveRisk(attr, method.Name, isExternal, out var riskOrigin, out var riskPrefix);
 
                         result.Add(new ToolInfo
                         {
@@ -71,7 +90,9 @@ namespace AjisaiFlow.UnityAgent.Editor
                             attribute = attr,
                             isExternal = isExternal,
                             assemblyName = asmName,
-                            resolvedRisk = risk
+                            resolvedRisk = risk,
+                            riskOrigin = riskOrigin,
+                            riskPrefix = riskPrefix
                         });
                     }
                 }
@@ -116,32 +137,43 @@ namespace AjisaiFlow.UnityAgent.Editor
 
         /// <summary>
         /// リスク解決: 内蔵ツールはメソッド名プレフィックスで判定、外部ツールは属性値をそのまま使用。
+        /// origin には決め手になったもの、prefix には名前で決めたときのプレフィックスを返す。
         /// </summary>
-        private static ToolRisk ResolveRisk(AgentToolAttribute attr, string methodName, bool isExternal)
+        internal static ToolRisk ResolveRisk(AgentToolAttribute attr, string methodName, bool isExternal,
+            out ToolRiskOrigin origin, out string prefix)
         {
+            prefix = null;
+
             // 外部ツール → 属性の値をそのまま使用
             if (isExternal)
+            {
+                origin = ToolRiskOrigin.External;
                 return attr.Risk;
+            }
 
             // 内蔵ツール → 属性が明示的に Safe/Dangerous を指定していれば尊重、
             //   そうでない (default=Caution) 場合のみメソッド名プレフィックスで判定
             if (attr.Risk == ToolRisk.Safe || attr.Risk == ToolRisk.Dangerous)
+            {
+                origin = ToolRiskOrigin.Explicit;
                 return attr.Risk;
+            }
 
             // Caution は属性の既定値でもあるため「Caution を指定した」と「未指定」を値だけでは
             // 区別できない。RiskExplicit を立てたときだけ指定として扱い、名前による分類を飛ばす。
             // 既定値を変えて区別する手もあるが、Risk = ToolRisk.Caution と書きつつ実際は名前判定に
             // 頼っている既存ツールが 20 件以上あり、そちらのリスクが黙って下がってしまう。
             if (attr.RiskExplicit)
+            {
+                origin = ToolRiskOrigin.Explicit;
                 return attr.Risk;
+            }
 
-            return ClassifyByMethodName(methodName);
+            var risk = ClassifyByMethodName(methodName, out prefix);
+            origin = prefix != null ? ToolRiskOrigin.NamePrefix : ToolRiskOrigin.Default;
+            return risk;
         }
 
-        /// <summary>
-        /// メソッド名プレフィックスからリスクレベルを判定する。
-        /// 内蔵ツールのフォールバック判定として利用。
-        /// </summary>
         /// <summary>
         /// AgentToolAttribute を取得する。同一アセンブリの型が一致しない場合は
         /// 文字列ベースで検索し、プロパティをリフレクションで読み取る。
@@ -173,36 +205,51 @@ namespace AjisaiFlow.UnityAgent.Editor
             return result;
         }
 
+        // Dangerous を先に調べる。"BatchDelete" は "Delete" で始まらないので、"Delete" に隠れることはない。
+        private static readonly string[] DangerousPrefixes =
+        {
+            "Delete", "Remove", "Flatten", "Reset", "Clean", "Run", "Trigger", "BatchDelete",
+        };
+
+        private static readonly string[] SafePrefixes =
+        {
+            "List", "Get", "Inspect", "Search", "Find", "Show", "Validate", "Check", "Read",
+            "Preview", "Focus", "Select", "Capture", "Launch", "Open", "Ask",
+        };
+
+        /// <summary>
+        /// メソッド名プレフィックスからリスクレベルを判定する。
+        /// 内蔵ツールのフォールバック判定として利用。
+        /// </summary>
         internal static ToolRisk ClassifyByMethodName(string methodName)
         {
-            if (methodName.StartsWith("Delete") ||
-                methodName.StartsWith("Remove") ||
-                methodName.StartsWith("Flatten") ||
-                methodName.StartsWith("Reset") ||
-                methodName.StartsWith("Clean") ||
-                methodName.StartsWith("Run") ||
-                methodName.StartsWith("Trigger") ||
-                methodName.StartsWith("BatchDelete"))
-                return ToolRisk.Dangerous;
+            return ClassifyByMethodName(methodName, out _);
+        }
 
-            if (methodName.StartsWith("List") ||
-                methodName.StartsWith("Get") ||
-                methodName.StartsWith("Inspect") ||
-                methodName.StartsWith("Search") ||
-                methodName.StartsWith("Find") ||
-                methodName.StartsWith("Show") ||
-                methodName.StartsWith("Validate") ||
-                methodName.StartsWith("Check") ||
-                methodName.StartsWith("Read") ||
-                methodName.StartsWith("Preview") ||
-                methodName.StartsWith("Focus") ||
-                methodName.StartsWith("Select") ||
-                methodName.StartsWith("Capture") ||
-                methodName.StartsWith("Launch") ||
-                methodName.StartsWith("Open") ||
-                methodName.StartsWith("Ask"))
-                return ToolRisk.Safe;
+        /// <summary>
+        /// ClassifyByMethodName と同じ判定をし、当たったプレフィックスを返す。どれにも当たらなければ null で Caution。
+        /// </summary>
+        internal static ToolRisk ClassifyByMethodName(string methodName, out string matchedPrefix)
+        {
+            foreach (var p in DangerousPrefixes)
+            {
+                if (methodName.StartsWith(p, StringComparison.Ordinal))
+                {
+                    matchedPrefix = p;
+                    return ToolRisk.Dangerous;
+                }
+            }
 
+            foreach (var p in SafePrefixes)
+            {
+                if (methodName.StartsWith(p, StringComparison.Ordinal))
+                {
+                    matchedPrefix = p;
+                    return ToolRisk.Safe;
+                }
+            }
+
+            matchedPrefix = null;
             return ToolRisk.Caution;
         }
     }

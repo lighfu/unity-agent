@@ -372,6 +372,18 @@ namespace AjisaiFlow.UnityAgent.Editor
 
             AddDivider(parent);
 
+            AddSectionLabel(parent, M("Unity Console へのログ出力"),
+                M("警告とエラーは常に出力します。デバッグログには会話内容やツールの引数が含まれることがあります。"));
+
+            AddSwitchRow(parent, AgentSettings.ConsoleInfo,
+                _ => M("ツール呼び出しなどの通常ログ"),
+                newVal => { AgentSettings.ConsoleInfo = newVal; return newVal; });
+            AddSwitchRow(parent, AgentSettings.ConsoleDebug,
+                _ => M("デバッグログ（チャットのデバッグモードとは独立）"),
+                newVal => { AgentSettings.ConsoleDebug = newVal; return newVal; });
+
+            AddDivider(parent);
+
             // ── Debug mode ──
             AddSectionLabel(parent, M("デバッグモード"),
                 M("有効にするとチャットUI上でAPIリクエスト/レスポンスの詳細を折りたたみセクションとして表示します。"));
@@ -2123,7 +2135,7 @@ namespace AjisaiFlow.UnityAgent.Editor
             };
             parent.Add(modeDropdown);
 
-            // Port (InProc only — Bridge derives ports from project hash)
+            // Port settings
             if (AgentSettings.MCPServerMode == MCPServerMode.InProc)
             {
                 var portField = new MD3TextField(M("ポート"));
@@ -2140,17 +2152,52 @@ namespace AjisaiFlow.UnityAgent.Editor
             }
             else
             {
-                // Bridge mode: show derived ports as read-only info
-                var bridgeInfo = new MD3Text(
-                    $"{M("Bridge ポート")}: public={AgentSettings.MCPBridgePublicPort}, internal={AgentSettings.MCPBridgeInternalPort}",
-                    MD3TextStyle.BodySmall, color: _theme.OnSurfaceVariant);
-                bridgeInfo.style.marginLeft = 12;
-                bridgeInfo.style.marginRight = 12;
-                bridgeInfo.style.marginTop = 8;
-                parent.Add(bridgeInfo);
+                string publicText = AgentSettings.MCPBridgePublicPort.ToString();
+                string internalText = AgentSettings.MCPBridgeInternalPort.ToString();
+                AddTextField(parent, M("公開ポート (MCP)"), publicText, v => publicText = v);
+                AddTextField(parent, M("内部ポート (Unity)"), internalText, v => internalText = v);
+
+                void ApplyPorts(int publicPort, int internalPort)
+                {
+                    if (!AgentMCPServerBootstrap.TryApplyBridgePorts(publicPort, internalPort))
+                    {
+                        ShowSnackbar(M("ポートを変更できません。使用状況と Bridge のログを確認してください。"));
+                        return;
+                    }
+                    if (AgentSettings.MCPServerEnabled) SchedulePollBridgeStatus();
+                    EditorApplication.delayCall += RebuildContentArea;
+                    ShowSnackbar(M("Bridge のポートを保存しました。"));
+                }
+
+                var actions = new VisualElement();
+                actions.style.flexDirection = FlexDirection.Row;
+                actions.style.marginLeft = 12;
+                actions.style.marginTop = 8;
+                var apply = new MD3Button(M("適用"), MD3ButtonStyle.Tonal, size: MD3ButtonSize.Small);
+                apply.clicked += () =>
+                {
+                    if (!int.TryParse(publicText, out int publicPort) || publicPort < 1 || publicPort > 65535 ||
+                        !int.TryParse(internalText, out int internalPort) || internalPort < 1 || internalPort > 65535 ||
+                        publicPort == internalPort)
+                    {
+                        ShowSnackbar(M("公開・内部ポートには 1～65535 の異なる整数を指定してください。"));
+                        return;
+                    }
+                    ApplyPorts(publicPort, internalPort);
+                };
+                actions.Add(apply);
+                var reset = new MD3Button(M("自動設定に戻す"), MD3ButtonStyle.Outlined, size: MD3ButtonSize.Small);
+                reset.style.marginLeft = 6;
+                reset.clicked += () =>
+                {
+                    int port = AgentSettings.DefaultBridgePublicPort;
+                    ApplyPorts(port, port + 1);
+                };
+                actions.Add(reset);
+                parent.Add(actions);
 
                 var bridgeNote = new MD3Text(
-                    M("ポートはプロジェクトパスから自動派生します。Unity 起動時に Library/UnityAgent/Bridge.lock に pid が記録されます。"),
+                    M("変更すると稼働中の Bridge が再起動します。公開ポートを変更した場合はクライアントの URL も更新してください。"),
                     MD3TextStyle.BodySmall, color: _theme.OnSurfaceVariant);
                 bridgeNote.style.marginLeft = 12;
                 bridgeNote.style.marginRight = 12;
@@ -2170,6 +2217,19 @@ namespace AjisaiFlow.UnityAgent.Editor
                 AgentSettings.MCPServerExposeRisk = (AjisaiFlow.UnityAgent.SDK.ToolRisk)idx;
             };
             parent.Add(riskDropdown);
+
+            AddSwitchRow(parent, AgentSettings.MCPAllowPrivateAvatarUpload,
+                _ => M("VRChatアバターの非公開アップロードを許可"),
+                value =>
+                {
+                    AgentSettings.MCPAllowPrivateAvatarUpload = value;
+                    EditorApplication.delayCall += RebuildContentArea;
+                    return value;
+                });
+            if (AgentSettings.MCPAllowPrivateAvatarUpload)
+                AddSwitchRow(parent, Tools.AvatarUploadConsent.Enabled,
+                    _ => M("非公開テスト用の著作権確認に自動同意（再起動後も有効）"),
+                    Tools.AvatarUploadConsent.SetEnabled);
 
             // Token row
             string token = AgentSettings.MCPServerToken;

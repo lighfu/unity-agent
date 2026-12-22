@@ -32,13 +32,22 @@ namespace AjisaiFlow.UnityAgent.Editor.Tools
 
         internal static Component FindAvatarDescriptor(string avatarRootName)
         {
+            ResolveDescriptor(avatarRootName, out var descriptor);
+            return descriptor;
+        }
+
+        private static string ResolveDescriptor(string avatarRootName, out Component descriptor)
+        {
+            descriptor = null;
+            var descriptorType = FindVrcType(VrcDescriptorTypeName);
+            if (descriptorType == null) return "Error: VRChat SDK not found. Ensure VRChat Avatar SDK is installed.";
+
             var go = FindGO(avatarRootName);
-            if (go == null) return null;
+            if (go == null) return $"Error: GameObject '{avatarRootName}' not found.";
 
-            var type = FindVrcType(VrcDescriptorTypeName);
-            if (type == null) return null;
-
-            return go.GetComponent(type);
+            descriptor = go.GetComponent(descriptorType);
+            if (descriptor == null) return $"Error: No VRCAvatarDescriptor found on '{avatarRootName}'.";
+            return null;
         }
 
         [AgentTool("Inspect VRCAvatarDescriptor settings (Viewpoint, LipSync, Eye Look, Playable Layers, Lower Body, Expressions, Colliders, Rig). Requires VRChat SDK.")]
@@ -649,21 +658,14 @@ namespace AjisaiFlow.UnityAgent.Editor.Tools
         [AgentTool("List expression parameters from the VRCExpressionParameters asset assigned to the avatar. RAW VRC SDK ONLY — does NOT include parameters added by NDMF/Modular Avatar/VRCFury at build time. Related: ListNDMFParameters returns the full post-build view (recommended companion call when NDMF is installed).")]
         public static string ListVRCExpressionParameters(string avatarRootName)
         {
-            var descriptorType = FindVrcType(VrcDescriptorTypeName);
-            if (descriptorType == null) return "Error: VRChat SDK not found. Ensure VRChat Avatar SDK is installed.";
+            string error = ResolveDescriptor(avatarRootName, out var descriptor);
+            if (error != null) return error;
 
-            var go = FindGO(avatarRootName);
-            if (go == null) return $"Error: GameObject '{avatarRootName}' not found.";
-
-            var descriptor = go.GetComponent(descriptorType);
-            if (descriptor == null) return $"Error: No VRCAvatarDescriptor found on '{avatarRootName}'.";
-
-            var so = new SerializedObject(descriptor);
-            var exprParamsProp = so.FindProperty("expressionParameters");
-            if (exprParamsProp == null || exprParamsProp.objectReferenceValue == null)
+            var paramsObj = ParameterBudgetReader.GetExpressionParametersAsset(descriptor);
+            if (paramsObj == null)
                 return $"No ExpressionParameters assigned on '{avatarRootName}'.";
 
-            var paramsSo = new SerializedObject(exprParamsProp.objectReferenceValue);
+            var paramsSo = new SerializedObject(paramsObj);
             var parameters = paramsSo.FindProperty("parameters");
             if (parameters == null || !parameters.isArray)
                 return "Error: Could not read parameters array.";
@@ -675,7 +677,7 @@ namespace AjisaiFlow.UnityAgent.Editor.Tools
                 sb.AppendLine("[Related] NDMF detected — call ListNDMFParameters('" + avatarRootName + "') for the full build-time view (includes MA/VRCFury/PhysBone/Contact additions).");
             else
                 sb.AppendLine("[Note] Static asset only. NDMF is not installed, so no build-time additions exist for this scene.");
-            sb.AppendLine($"Expression Parameters on '{avatarRootName}' (asset='{exprParamsProp.objectReferenceValue.name}', {parameters.arraySize}):");
+            sb.AppendLine($"Expression Parameters on '{avatarRootName}' (asset='{paramsObj.name}', {parameters.arraySize}):");
 
             int totalCost = 0;
             for (int i = 0; i < parameters.arraySize; i++)
@@ -690,21 +692,10 @@ namespace AjisaiFlow.UnityAgent.Editor.Tools
                 string nameStr = paramName != null ? paramName.stringValue : "?";
                 if (string.IsNullOrEmpty(nameStr)) continue;
 
-                string typeStr = "?";
-                int cost = 0;
-                if (valueType != null)
-                {
-                    switch (valueType.intValue)
-                    {
-                        case 0: typeStr = "Int"; cost = 8; break;
-                        case 1: typeStr = "Float"; cost = 8; break;
-                        case 2: typeStr = "Bool"; cost = 1; break;
-                        default: typeStr = $"Unknown({valueType.intValue})"; break;
-                    }
-                }
-
+                string typeStr = ParameterBudget.TypeName(valueType?.intValue ?? -1);
                 bool isSynced = networkSynced != null && networkSynced.boolValue;
-                if (isSynced) totalCost += cost;
+                int cost = isSynced ? ParameterBudgetReader.BitCost(param) : 0;
+                totalCost += cost;
 
                 float defV = defaultValue?.floatValue ?? 0f;
                 string defaultStr = typeStr == "Bool"
@@ -728,14 +719,8 @@ namespace AjisaiFlow.UnityAgent.Editor.Tools
         public static string InspectVRCExpressionsMenu(string avatarRootName, int maxDepth = 3)
         {
             if (maxDepth < 0) return "Error: maxDepth must be a non-negative integer.";
-            var descriptorType = FindVrcType(VrcDescriptorTypeName);
-            if (descriptorType == null) return "Error: VRChat SDK not found. Ensure VRChat Avatar SDK is installed.";
-
-            var go = FindGO(avatarRootName);
-            if (go == null) return $"Error: GameObject '{avatarRootName}' not found.";
-
-            var descriptor = go.GetComponent(descriptorType);
-            if (descriptor == null) return $"Error: No VRCAvatarDescriptor found on '{avatarRootName}'.";
+            string error = ResolveDescriptor(avatarRootName, out var descriptor);
+            if (error != null) return error;
 
             var so = new SerializedObject(descriptor);
             var menuProp = so.FindProperty("expressionsMenu");
@@ -907,21 +892,13 @@ namespace AjisaiFlow.UnityAgent.Editor.Tools
         [AgentTool("Add a parameter to VRCExpressionParameters. type: Bool, Int, or Float. saved=true persists between sessions. synced=true syncs to other players.")]
         public static string AddVRCExpressionParameter(string avatarRootName, string paramName, string type = "Bool", float defaultValue = 0f, bool saved = true, bool synced = true)
         {
-            var descriptorType = FindVrcType(VrcDescriptorTypeName);
-            if (descriptorType == null) return "Error: VRChat SDK not found.";
+            string error = ResolveDescriptor(avatarRootName, out var descriptor);
+            if (error != null) return error;
 
-            var go = FindGO(avatarRootName);
-            if (go == null) return $"Error: GameObject '{avatarRootName}' not found.";
-
-            var descriptor = go.GetComponent(descriptorType);
-            if (descriptor == null) return $"Error: No VRCAvatarDescriptor found on '{avatarRootName}'.";
-
-            var so = new SerializedObject(descriptor);
-            var exprParamsProp = so.FindProperty("expressionParameters");
-            if (exprParamsProp == null || exprParamsProp.objectReferenceValue == null)
+            var paramsObj = ParameterBudgetReader.GetExpressionParametersAsset(descriptor);
+            if (paramsObj == null)
                 return $"Error: No ExpressionParameters asset assigned on '{avatarRootName}'. Assign one first.";
 
-            var paramsObj = exprParamsProp.objectReferenceValue;
             var paramsSo = new SerializedObject(paramsObj);
             var parameters = paramsSo.FindProperty("parameters");
             if (parameters == null || !parameters.isArray)
@@ -955,102 +932,20 @@ namespace AjisaiFlow.UnityAgent.Editor.Tools
             newParam.FindPropertyRelative("defaultValue").floatValue = defaultValue;
             newParam.FindPropertyRelative("saved").boolValue = saved;
             newParam.FindPropertyRelative("networkSynced").boolValue = synced;
+            // Insertion can zero the first element or copy the preceding custom width.
+            var width = newParam.FindPropertyRelative("bitWidth");
+            if (width != null) width.intValue = ParameterBudget.DefaultBitWidth;
+            int cost = synced ? ParameterBudgetReader.BitCost(newParam) : 0;
 
             paramsSo.ApplyModifiedProperties();
             EditorUtility.SetDirty(paramsObj);
 
-            int cost = valueType == 2 ? 1 : 8;
             return $"Success: Added parameter '{paramName}' ({type}, default={defaultValue}, saved={saved}, synced={synced}, cost={cost}bit) to ExpressionParameters.";
         }
 
-        [AgentTool("Add a Toggle control to VRC Expressions Menu. paramName must match an ExpressionParameters entry. subMenuPath: if specified, adds to a submenu (creates if needed). value is the activation value (default 1).")]
+        [AgentTool("Add a Toggle control to VRC Expressions Menu. Warns after adding if paramName is missing from the static ExpressionParameters asset. subMenuPath: path to an existing submenu. value is the activation value (default 1).")]
         public static string AddVRCExpressionsMenuToggle(string avatarRootName, string controlName, string paramName, float value = 1f, string subMenuPath = "")
-        {
-            var descriptorType = FindVrcType(VrcDescriptorTypeName);
-            if (descriptorType == null) return "Error: VRChat SDK not found.";
-
-            var go = FindGO(avatarRootName);
-            if (go == null) return $"Error: GameObject '{avatarRootName}' not found.";
-
-            var descriptor = go.GetComponent(descriptorType);
-            if (descriptor == null) return $"Error: No VRCAvatarDescriptor found on '{avatarRootName}'.";
-
-            var so = new SerializedObject(descriptor);
-            var menuProp = so.FindProperty("expressionsMenu");
-            if (menuProp == null || menuProp.objectReferenceValue == null)
-                return $"Error: No ExpressionsMenu asset assigned on '{avatarRootName}'. Assign one first.";
-
-            var targetMenu = menuProp.objectReferenceValue;
-
-            // Navigate to submenu if specified
-            if (!string.IsNullOrEmpty(subMenuPath))
-            {
-                var parts = subMenuPath.Split('/');
-                foreach (var part in parts)
-                {
-                    var menuSo = new SerializedObject(targetMenu);
-                    var controls = menuSo.FindProperty("controls");
-                    if (controls == null) return "Error: Could not read menu controls.";
-
-                    UnityEngine.Object foundSubMenu = null;
-                    for (int i = 0; i < controls.arraySize; i++)
-                    {
-                        var ctrl = controls.GetArrayElementAtIndex(i);
-                        var ctrlName = ctrl.FindPropertyRelative("name");
-                        var ctrlType = ctrl.FindPropertyRelative("type");
-                        if (ctrlName != null && ctrlName.stringValue == part && ctrlType != null && ctrlType.intValue == 103)
-                        {
-                            var subMenu = ctrl.FindPropertyRelative("subMenu");
-                            if (subMenu != null && subMenu.objectReferenceValue != null)
-                                foundSubMenu = subMenu.objectReferenceValue;
-                        }
-                    }
-
-                    if (foundSubMenu == null)
-                        return $"Error: Submenu '{part}' not found in menu. Create it first or omit subMenuPath.";
-                    targetMenu = foundSubMenu;
-                }
-            }
-
-            var targetMenuSo = new SerializedObject(targetMenu);
-            var menuControls = targetMenuSo.FindProperty("controls");
-            if (menuControls == null) return "Error: Could not read menu controls.";
-
-            if (menuControls.arraySize >= 8)
-                return "Error: Menu already has 8 controls (VRChat maximum). Use a submenu.";
-
-            // Check if control already exists
-            for (int i = 0; i < menuControls.arraySize; i++)
-            {
-                var existingName = menuControls.GetArrayElementAtIndex(i).FindPropertyRelative("name");
-                if (existingName != null && existingName.stringValue == controlName)
-                    return $"Info: Control '{controlName}' already exists in the menu.";
-            }
-
-            Undo.RecordObject(targetMenu, "Add Expressions Menu Toggle");
-
-            int newIndex = menuControls.arraySize;
-            menuControls.InsertArrayElementAtIndex(newIndex);
-            var newControl = menuControls.GetArrayElementAtIndex(newIndex);
-            ClearMenuControl(newControl);
-            newControl.FindPropertyRelative("name").stringValue = controlName;
-            newControl.FindPropertyRelative("type").intValue = 102; // Toggle
-            newControl.FindPropertyRelative("value").floatValue = value;
-
-            // Set parameter
-            var paramProp = newControl.FindPropertyRelative("parameter");
-            if (paramProp != null)
-            {
-                var paramNameProp = paramProp.FindPropertyRelative("name");
-                if (paramNameProp != null)
-                    paramNameProp.stringValue = paramName;
-            }
-
-            targetMenuSo.ApplyModifiedProperties();
-            EditorUtility.SetDirty(targetMenu);
-
-            return $"Success: Added Toggle control '{controlName}' (param='{paramName}', value={value}) to existing Expressions Menu.";
-        }
+            => AddParameterControl(avatarRootName, controlName, paramName, value, subMenuPath, toggle: true);
 
         [AgentTool("Create ON/OFF toggle animation clips for a GameObject (enable/disable). Creates two clips: one that activates and one that deactivates the object. targetPath is the path relative to avatar root (e.g. 'Sailor-Jersey' or 'Armature/Hips/Object'). Returns the created clip paths.")]
         public static string CreateToggleAnimations(string avatarRootName, string targetPath, string saveDir = "")
@@ -1386,17 +1281,10 @@ namespace AjisaiFlow.UnityAgent.Editor.Tools
         /// Navigate to the target menu from avatar descriptor, handling subMenuPath traversal.
         /// Returns null on error (error message set in errorMsg).
         /// </summary>
-        private static UnityEngine.Object NavigateToTargetMenu(string avatarRootName, string subMenuPath, out string errorMsg)
+        private static UnityEngine.Object NavigateToTargetMenu(string avatarRootName, string subMenuPath, out string errorMsg, out Component descriptor)
         {
-            errorMsg = null;
-            var descriptorType = FindVrcType(VrcDescriptorTypeName);
-            if (descriptorType == null) { errorMsg = "Error: VRChat SDK not found."; return null; }
-
-            var go = FindGO(avatarRootName);
-            if (go == null) { errorMsg = $"Error: GameObject '{avatarRootName}' not found."; return null; }
-
-            var descriptor = go.GetComponent(descriptorType);
-            if (descriptor == null) { errorMsg = $"Error: No VRCAvatarDescriptor found on '{avatarRootName}'."; return null; }
+            errorMsg = ResolveDescriptor(avatarRootName, out descriptor);
+            if (errorMsg != null) return null;
 
             var so = new SerializedObject(descriptor);
             var menuProp = so.FindProperty("expressionsMenu");
@@ -1457,8 +1345,12 @@ namespace AjisaiFlow.UnityAgent.Editor.Tools
 
         [AgentTool("Add a Button control to VRC Expressions Menu. Button sets param while held, resets after ~1s. subMenuPath navigates to a submenu first.")]
         public static string AddVRCExpressionsMenuButton(string avatarRootName, string controlName, string paramName, float value = 1f, string subMenuPath = "")
+            => AddParameterControl(avatarRootName, controlName, paramName, value, subMenuPath, toggle: false);
+
+        private static string AddParameterControl(string avatarRootName, string controlName, string paramName,
+            float value, string subMenuPath, bool toggle)
         {
-            var targetMenu = NavigateToTargetMenu(avatarRootName, subMenuPath, out string err);
+            var targetMenu = NavigateToTargetMenu(avatarRootName, subMenuPath, out string err, out var descriptor);
             if (targetMenu == null) return err;
 
             var targetMenuSo = new SerializedObject(targetMenu);
@@ -1468,34 +1360,37 @@ namespace AjisaiFlow.UnityAgent.Editor.Tools
             string validation = ValidateMenuForNewControl(menuControls, controlName);
             if (validation != null) return validation;
 
-            Undo.RecordObject(targetMenu, "Add Expressions Menu Button");
+            string kind = toggle ? "Toggle" : "Button";
+            Undo.RecordObject(targetMenu, $"Add Expressions Menu {kind}");
 
             int newIndex = menuControls.arraySize;
             menuControls.InsertArrayElementAtIndex(newIndex);
             var newControl = menuControls.GetArrayElementAtIndex(newIndex);
             ClearMenuControl(newControl);
             newControl.FindPropertyRelative("name").stringValue = controlName;
-            newControl.FindPropertyRelative("type").intValue = 101; // Button
+            newControl.FindPropertyRelative("type").intValue = toggle ? 102 : 101;
             newControl.FindPropertyRelative("value").floatValue = value;
 
-            var paramProp = newControl.FindPropertyRelative("parameter");
-            if (paramProp != null)
-            {
-                var paramNameProp = paramProp.FindPropertyRelative("name");
-                if (paramNameProp != null)
-                    paramNameProp.stringValue = paramName;
-            }
-
+            var parameterName = newControl.FindPropertyRelative("parameter")?.FindPropertyRelative("name");
+            if (parameterName == null) return "Error: Could not set the menu parameter.";
+            parameterName.stringValue = paramName;
             targetMenuSo.ApplyModifiedProperties();
             EditorUtility.SetDirty(targetMenu);
 
-            return $"Success: Added Button control '{controlName}' (param='{paramName}', value={value}) to Expressions Menu.";
+            string result = $"Success: Added {kind} control '{controlName}' (param='{paramName}', value={value}) to Expressions Menu.";
+            if (!toggle) return result;
+
+            var asset = ParameterBudgetReader.GetExpressionParametersAsset(descriptor);
+            var declarations = ParameterBudgetReader.ReadExpressionParameters(asset, "asset", out _);
+            return result + (declarations?.Any(p => p.Name == paramName) == true
+                ? ""
+                : $"\nWarning: Parameter '{paramName}' could not be verified in the static ExpressionParameters asset. Declare it or ensure it is added at build time.");
         }
 
         [AgentTool("Add a SubMenu control to VRC Expressions Menu. Creates a new menu asset and links it. savePath: where to save the new menu asset (auto-generated if empty). subMenuPath navigates to a submenu first.")]
         public static string AddVRCExpressionsMenuSubMenu(string avatarRootName, string controlName, string savePath = "", string subMenuPath = "")
         {
-            var targetMenu = NavigateToTargetMenu(avatarRootName, subMenuPath, out string err);
+            var targetMenu = NavigateToTargetMenu(avatarRootName, subMenuPath, out string err, out _);
             if (targetMenu == null) return err;
 
             var targetMenuSo = new SerializedObject(targetMenu);
@@ -1549,7 +1444,7 @@ namespace AjisaiFlow.UnityAgent.Editor.Tools
         [AgentTool("Add a RadialPuppet control to VRC Expressions Menu. Controls a float parameter (0-1) with a radial slider. subMenuPath navigates to a submenu first.")]
         public static string AddVRCExpressionsMenuRadialPuppet(string avatarRootName, string controlName, string paramName, string subMenuPath = "")
         {
-            var targetMenu = NavigateToTargetMenu(avatarRootName, subMenuPath, out string err);
+            var targetMenu = NavigateToTargetMenu(avatarRootName, subMenuPath, out string err, out _);
             if (targetMenu == null) return err;
 
             var targetMenuSo = new SerializedObject(targetMenu);
@@ -1588,7 +1483,7 @@ namespace AjisaiFlow.UnityAgent.Editor.Tools
         [AgentTool("Remove a control from VRC Expressions Menu by name. Requires user confirmation. subMenuPath navigates to a submenu first.")]
         public static string RemoveVRCExpressionsMenuControl(string avatarRootName, string controlName, string subMenuPath = "")
         {
-            var targetMenu = NavigateToTargetMenu(avatarRootName, subMenuPath, out string err);
+            var targetMenu = NavigateToTargetMenu(avatarRootName, subMenuPath, out string err, out _);
             if (targetMenu == null) return err;
 
             var targetMenuSo = new SerializedObject(targetMenu);
@@ -1622,21 +1517,13 @@ namespace AjisaiFlow.UnityAgent.Editor.Tools
         [AgentTool("Remove a parameter from VRCExpressionParameters by name. Requires user confirmation.")]
         public static string RemoveVRCExpressionParameter(string avatarRootName, string paramName)
         {
-            var descriptorType = FindVrcType(VrcDescriptorTypeName);
-            if (descriptorType == null) return "Error: VRChat SDK not found.";
+            string error = ResolveDescriptor(avatarRootName, out var descriptor);
+            if (error != null) return error;
 
-            var go = FindGO(avatarRootName);
-            if (go == null) return $"Error: GameObject '{avatarRootName}' not found.";
-
-            var descriptor = go.GetComponent(descriptorType);
-            if (descriptor == null) return $"Error: No VRCAvatarDescriptor found on '{avatarRootName}'.";
-
-            var so = new SerializedObject(descriptor);
-            var exprParamsProp = so.FindProperty("expressionParameters");
-            if (exprParamsProp == null || exprParamsProp.objectReferenceValue == null)
+            var paramsObj = ParameterBudgetReader.GetExpressionParametersAsset(descriptor);
+            if (paramsObj == null)
                 return $"Error: No ExpressionParameters asset assigned on '{avatarRootName}'.";
 
-            var paramsObj = exprParamsProp.objectReferenceValue;
             var paramsSo = new SerializedObject(paramsObj);
             var parameters = paramsSo.FindProperty("parameters");
             if (parameters == null || !parameters.isArray)

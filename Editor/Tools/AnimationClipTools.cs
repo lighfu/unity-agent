@@ -56,7 +56,7 @@ keyframes: Comma-separated 'time:value' pairs. Example: '0:0, 0.5:45, 1.0:0'
   For position, values are in local space METERS.
   For blendShape, values are 0-100.
   For active, use 0 or 1.")]
-        public static string SetAnimationCurve(string clipPath, string bonePath, string property, string keyframes)
+        public static string SetAnimationCurve(string clipPath, [AllowEmptyString] string bonePath, string property, string keyframes)
         {
             var clip = AssetDatabase.LoadAssetAtPath<AnimationClip>(clipPath);
             if (clip == null)
@@ -89,8 +89,8 @@ keyframes: Comma-separated 'time:value' pairs. Example: '0:0, 0.5:45, 1.0:0'
             return $"Success: Set curve '{property}' on '{bonePath}' ({keys.Length} keyframes, duration={duration:F2}s).";
         }
 
-        [AgentTool("Remove an animation curve from an AnimationClip. bonePath and property must match an existing curve.")]
-        public static string RemoveAnimationCurve(string clipPath, string bonePath, string property)
+        [AgentTool("Remove an animation curve from an AnimationClip. bonePath and property must match an existing curve. Use an empty bonePath for the root object.")]
+        public static string RemoveAnimationCurve(string clipPath, [AllowEmptyString] string bonePath, string property)
         {
             var clip = AssetDatabase.LoadAssetAtPath<AnimationClip>(clipPath);
             if (clip == null)

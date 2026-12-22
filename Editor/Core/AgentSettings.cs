@@ -40,6 +40,8 @@ namespace AjisaiFlow.UnityAgent.Editor
         private const string EnabledExternalToolsKey = "UnityAgent_EnabledExternalTools";
         private const string UILanguageKey = "UnityAgent_UILanguage";
         private const string DiscordLoggingEnabledKey = "UnityAgent_DiscordLoggingEnabled";
+        private const string ConsoleInfoKey = "UnityAgent_ConsoleInfo";
+        private const string ConsoleDebugKey = "UnityAgent_ConsoleDebug";
         private const string DebugModeKey = "UnityAgent_DebugMode";
         private const string AllowRemoteInsecureHttpKey = "UnityAgent_AllowRemoteInsecureHttp";
         private const string ThemeModeKey = "UnityAgent_ThemeMode";
@@ -265,10 +267,47 @@ namespace AjisaiFlow.UnityAgent.Editor
             }
         }
 
+        // MCP worker threads must not initialize or read the settings dictionary while logging.
+        private static volatile bool _consoleInfo;
+        private static volatile bool _consoleDebug;
+        private static volatile bool _debugMode;
+
+        [InitializeOnLoadMethod]
+        private static void LoadLoggingSettings()
+        {
+            _consoleInfo = SettingsStore.GetBool(ConsoleInfoKey);
+            _consoleDebug = SettingsStore.GetBool(ConsoleDebugKey);
+            _debugMode = SettingsStore.GetBool(DebugModeKey);
+        }
+
+        public static bool ConsoleInfo
+        {
+            get => _consoleInfo;
+            set
+            {
+                SettingsStore.SetBool(ConsoleInfoKey, value);
+                _consoleInfo = value;
+            }
+        }
+
+        public static bool ConsoleDebug
+        {
+            get => _consoleDebug;
+            set
+            {
+                SettingsStore.SetBool(ConsoleDebugKey, value);
+                _consoleDebug = value;
+            }
+        }
+
         public static bool DebugMode
         {
-            get => SettingsStore.GetBool(DebugModeKey, false);
-            set => SettingsStore.SetBool(DebugModeKey, value);
+            get => _debugMode;
+            set
+            {
+                SettingsStore.SetBool(DebugModeKey, value);
+                _debugMode = value;
+            }
         }
 
         /// <summary>
@@ -432,35 +471,27 @@ namespace AjisaiFlow.UnityAgent.Editor
             set => SettingsStore.SetInt(MCPServerModeKey, (int)value);
         }
 
-        /// <summary>
-        /// Bridge モード時に Unity ↔ bridge 間 TCP に使う内部ポート。
-        /// プロジェクトパスから FNV-1a で派生させて衝突しにくい数値にする。
-        /// </summary>
+        internal static int DefaultBridgePublicPort => DeriveBridgePort(17000, 1000);
+
         public static int MCPBridgeInternalPort
         {
-            get
-            {
-                int port = SettingsStore.GetInt("UnityAgent_MCPBridgeInternalPort", 0);
-                if (port > 0) return port;
-                int derived = DeriveBridgePort(17000, 1000) + 1; // odd number for internal
-                SettingsStore.SetInt("UnityAgent_MCPBridgeInternalPort", derived);
-                return derived;
-            }
+            get => GetBridgePort("UnityAgent_MCPBridgeInternalPort", 1);
+            internal set => SettingsStore.SetInt("UnityAgent_MCPBridgeInternalPort", value);
         }
 
-        /// <summary>
-        /// MCP クライアントが叩く公開ポート。プロジェクトパスから派生 (内部ポート - 1)。
-        /// </summary>
         public static int MCPBridgePublicPort
         {
-            get
-            {
-                int port = SettingsStore.GetInt("UnityAgent_MCPBridgePublicPort", 0);
-                if (port > 0) return port;
-                int derived = DeriveBridgePort(17000, 1000); // even number for public
-                SettingsStore.SetInt("UnityAgent_MCPBridgePublicPort", derived);
-                return derived;
-            }
+            get => GetBridgePort("UnityAgent_MCPBridgePublicPort", 0);
+            internal set => SettingsStore.SetInt("UnityAgent_MCPBridgePublicPort", value);
+        }
+
+        private static int GetBridgePort(string key, int offset)
+        {
+            int port = SettingsStore.GetInt(key, 0);
+            if (port > 0 && port <= 65535) return port;
+            port = DefaultBridgePublicPort + offset;
+            SettingsStore.SetInt(key, port);
+            return port;
         }
 
         /// <summary>
@@ -567,6 +598,16 @@ namespace AjisaiFlow.UnityAgent.Editor
             SetDisabledSkills(skills);
         }
 
+        public static bool MCPAllowPrivateAvatarUpload
+        {
+            get => SettingsStore.GetBool("UnityAgent_MCPAllowPrivateAvatarUpload", false);
+            set
+            {
+                if (!value) Tools.AvatarUploadConsent.SetEnabled(false);
+                SettingsStore.SetBool("UnityAgent_MCPAllowPrivateAvatarUpload", value);
+            }
+        }
+
         // ─── Disabled Tools / Enabled External Tools ───
 
         /// <summary>
@@ -577,6 +618,8 @@ namespace AjisaiFlow.UnityAgent.Editor
         {
             if (isExternal)
                 return GetEnabledExternalTools().Contains(toolName);
+            if (toolName == nameof(Tools.VRChatUploadTools.UploadPrivateVRChatAvatar) && !MCPAllowPrivateAvatarUpload)
+                return false;
             return !GetDisabledTools().Contains(toolName);
         }
 

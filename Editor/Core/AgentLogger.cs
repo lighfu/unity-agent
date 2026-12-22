@@ -80,8 +80,11 @@ namespace AjisaiFlow.UnityAgent.Editor
                 if (_count < MaxEntries) _count++;
             }
 
-            // Warning/Error は Unity Console にも出力
-            if (level >= LogLevel.Warning)
+            if (level == LogLevel.Debug)
+                WriteConsoleDebug(tag, message);
+            else if (level == LogLevel.Info && AgentSettings.ConsoleInfo)
+                UnityEngine.Debug.Log($"[UnityAgent:{tag}] {message}");
+            else if (level >= LogLevel.Warning)
             {
                 string formatted = $"[UnityAgent:{tag}] {message}";
                 if (level == LogLevel.Warning)
@@ -93,11 +96,18 @@ namespace AjisaiFlow.UnityAgent.Editor
             OnLogAdded?.Invoke(entry);
         }
 
-        /// <summary>DebugMode が有効な時のみ記録する。</summary>
+        internal static void WriteConsoleDebug(LogTag tag, string message)
+        {
+            if (AgentSettings.ConsoleDebug)
+                UnityEngine.Debug.Log($"[UnityAgent:{tag}] [Debug] {message}");
+        }
+
         public static void Debug(LogTag tag, string message)
         {
-            if (!AgentSettings.DebugMode) return;
-            Log(LogLevel.Debug, tag, message);
+            if (AgentSettings.DebugMode)
+                Log(LogLevel.Debug, tag, message);
+            else
+                WriteConsoleDebug(tag, message);
         }
 
         public static void Info(LogTag tag, string message)

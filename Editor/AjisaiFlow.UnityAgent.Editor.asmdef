@@ -15,8 +15,6 @@
         "VRCQuestTools",
         "net.nekobako.BlendShapeModifier.Runtime",
         "AnimatorAsCode.V1",
-        "AnimatorAsCode.V1.VRChat",
-        "AnimatorAsCode.V1.ModularAvatar",
         "com.anatawa12.avatar-optimizer.runtime",
         "lilToon.Editor",
         "jp.lilxyzw.ndmfmeshsimplifier.runtime",
@@ -72,6 +70,21 @@
             "name": "dev.hai-vr.animator-as-code.v1",
             "expression": "",
             "define": "ANIMATOR_AS_CODE"
+        },
+        {
+            "name": "dev.hai-vr.animator-as-code.v1.vrchat",
+            "expression": "",
+            "define": "ANIMATOR_AS_CODE_VRCHAT"
+        },
+        {
+            "name": "dev.hai-vr.animator-as-code.v1.modular-avatar",
+            "expression": "",
+            "define": "ANIMATOR_AS_CODE_MODULAR_AVATAR"
+        },
+        {
+            "name": "com.vrchat.avatars",
+            "expression": "",
+            "define": "VRC_AVATARS_SDK"
         },
         {
             "name": "com.anatawa12.avatar-optimizer",

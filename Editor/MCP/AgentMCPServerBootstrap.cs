@@ -40,9 +40,6 @@ namespace AjisaiFlow.UnityAgent.Editor.MCP
             AssemblyReloadEvents.beforeAssemblyReload += StopBeforeReload;
             EditorApplication.quitting += StopOnQuit;
 
-            // モーダル自動応答のルールはファイルに持つので、リロードのたびに読み直して
-            // ポーラーを張り直す。MCP の有効/無効とは独立 (チャット UI からも使うため)。
-            EditorApplication.delayCall += ModalAutoAnswer.Initialize;
             AssemblyReloadEvents.beforeAssemblyReload += ModalAutoAnswer.Shutdown;
             EditorApplication.quitting += ModalAutoAnswer.Shutdown;
         }
@@ -50,6 +47,9 @@ namespace AjisaiFlow.UnityAgent.Editor.MCP
         static void StartOnFirstUpdate()
         {
             EditorApplication.update -= StartOnFirstUpdate;
+            // Reload the saved modal rules on the same background-safe update as reconnect.
+            // The chat UI uses these rules even when the MCP server is disabled.
+            ModalAutoAnswer.Initialize();
             StartIfEnabled();
         }
 
@@ -79,22 +79,16 @@ namespace AjisaiFlow.UnityAgent.Editor.MCP
             }
         }
 
-        static void StopBeforeReload()
-        {
-            Stop("domain_reload");
-        }
+        static void StopBeforeReload() => Stop("domain_reload");
 
-        static void StopOnQuit()
-        {
-            Stop("editor_quit");
-        }
+        static void StopOnQuit() => Stop("editor_quit");
 
         static void Stop(string reason)
         {
             EditorApplication.update -= StartOnFirstUpdate;
             StopSupervisor();
             var mode = AgentSettings.MCPServerMode;
-            AgentLogger.Info(LogTag.MCP, $"[Bootstrap] Stop mode={mode} reason={reason}");
+            AgentLogger.Info(LogTag.MCP, $"[Bootstrap] stop mode={mode} reason={reason}");
             switch (mode)
             {
                 case MCPServerMode.Bridge:
@@ -132,6 +126,77 @@ namespace AjisaiFlow.UnityAgent.Editor.MCP
 
         /// <summary>spawn 失敗ログの連投を防ぐフラグ (最初の 1 回だけ Error、以降は Debug)。</summary>
         static bool _spawnErrorLogged;
+
+        internal static bool TryApplyBridgePorts(int publicPort, int internalPort)
+        {
+            if (publicPort < 1 || publicPort > 65535 || internalPort < 1 || internalPort > 65535 ||
+                publicPort == internalPort || AgentSettings.MCPServerMode != MCPServerMode.Bridge)
+                return false;
+
+            int oldPublic = AgentSettings.MCPBridgePublicPort;
+            int oldInternal = AgentSettings.MCPBridgeInternalPort;
+            if (publicPort == oldPublic && internalPort == oldInternal) return true;
+
+            // Check new listeners before interrupting a working connection. Allow swapping ports.
+            void CheckAvailable(int port)
+            {
+                if (port == oldPublic || port == oldInternal) return;
+                using var socket = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);
+                socket.Bind(new System.Net.IPEndPoint(System.Net.IPAddress.Loopback, port));
+            }
+
+            try
+            {
+                CheckAvailable(publicPort);
+                CheckAvailable(internalPort);
+                // A disabled bridge can still be listening during its idle grace period.
+                StopBridgeForPortChange();
+            }
+            catch (Exception ex)
+            {
+                AgentLogger.Warning(LogTag.MCP, $"[Bootstrap] Cannot change bridge ports: {ex.Message}");
+                return false;
+            }
+
+            StopSupervisor();
+            _wasConnected = false;
+            AgentSettings.MCPBridgePublicPort = publicPort;
+            AgentSettings.MCPBridgeInternalPort = internalPort;
+            StartIfEnabled();
+            return true;
+        }
+
+        static void StopBridgeForPortChange()
+        {
+            string path = GetLockFilePath();
+            if (!File.Exists(path) || !int.TryParse(File.ReadAllText(path).Trim(), out int pid))
+            {
+                if (AgentMCPBridgeClient.Shared.IsConnected)
+                    throw new InvalidOperationException("Missing bridge process ID.");
+                return;
+            }
+
+            Process process;
+            try { process = Process.GetProcessById(pid); }
+            catch (ArgumentException) when (!AgentMCPBridgeClient.Shared.IsConnected) { return; } // stale lock
+            using (process)
+            {
+                if (process.HasExited && !AgentMCPBridgeClient.Shared.IsConnected) return;
+                // Never terminate a recycled PID or another project's executable.
+                string binary = ResolveBridgeBinary();
+                var comparison = Application.platform == RuntimePlatform.WindowsEditor
+                    ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+                if (process.StartTime.ToUniversalTime() > File.GetLastWriteTimeUtc(path) ||
+                    string.IsNullOrEmpty(binary) ||
+                    !string.Equals(process.MainModule.FileName, Path.GetFullPath(binary), comparison))
+                    throw new InvalidOperationException("Cannot verify the running bridge process.");
+
+                AgentMCPBridgeClient.Shared.Disconnect("port_change");
+                process.Kill();
+                if (!process.WaitForExit(2000))
+                    throw new TimeoutException("Bridge did not exit.");
+            }
+        }
 
         static void StartBridgeMode()
         {

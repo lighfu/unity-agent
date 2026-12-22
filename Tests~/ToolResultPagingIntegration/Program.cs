@@ -11,6 +11,7 @@ using System.Threading.Tasks;
 using AjisaiFlow.UnityAgent.Editor;
 using AjisaiFlow.UnityAgent.Editor.MCP;
 using AjisaiFlow.UnityAgent.Editor.Tools;
+using AjisaiFlow.UnityAgent.SDK;
 
 internal static class Program
 {
@@ -22,12 +23,12 @@ internal static class Program
             Assert(ListenerThreadTools.Match("ReadUnityToolResultPage", JNode.Obj(("resultId", JNode.Str("unknown"))), out string seedError) == null
                 && seedError.Contains("initialized"), "reader allowed before gate seed");
             ListenerThreadTools.RefreshReaderGateOnMainThread();
-            Invocation(); Validation(); AsyncImagesErrors(); ErrorPageAuthenticity(); ReaderGate(); FastRoutes(); SearchAndSchemas(); HttpRoutes(); BridgeRoutes();
+            Invocation(); Validation(); MutationBinding(); AsyncImagesErrors(); ErrorPageAuthenticity(); ReaderGate(); RiskLimitMessages(); ClientWaitClamp(); FastRoutes(); TargetAliases(); SearchAndSchemas(); HttpRoutes(); BridgeRoutes(); CallLedger();
             Console.WriteLine("Tool result paging integration tests passed: " + _checks + " checks.");
             return 0;
         }
         catch (Exception error) { Console.Error.WriteLine(error); return 1; }
-        finally { ToolResultPager.ResetForTests(); }
+        finally { ToolResultPager.ResetForTests(); ToolCallLedger.ResetForTests(); }
     }
 
     static void Assert(bool condition, string message) { _checks++; if (!condition) throw new Exception(message); }
@@ -96,12 +97,39 @@ internal static class Program
             var direct = Invoke("GetPagingFixture");
             Assert(JNode.Parse(direct.ResultText)["page"]["returned"].AsInt == 50, "direct tool default is unbounded");
             Assert(Invoke("GetPagingShortFixture").ResultText == "short", "short result changed");
-            var warning = Invoke("GetPagingFixture", JNode.Obj(("unused", JNode.Str("value"))));
-            Assert(JNode.Parse(warning.ResultText)["text"].AsString.StartsWith("Warning:"), "unknown argument warning was not in snapshot");
+            UnknownSafeArguments();
             var terminal = Invoke("ExecuteUnityTool", Envelope("GetPagingFixture", offset: int.MaxValue));
             Assert(!JNode.Parse(terminal.ResultText)["page"]["hasMore"].AsBool, "terminal offset overflowed");
         }
         finally { AgentMCPServer.OnCallFinish -= finish; }
+    }
+    static void UnknownSafeArguments()
+    {
+        // #35: read-only (Safe) tools reject unknown arguments before running, like mutating ones.
+        int before = FixtureTools.Calls;
+        var unknown = Invoke("GetPagingFixture", JNode.Obj(("unused", JNode.Str("value"))));
+        Assert(unknown.ErrorCode == -32602 && unknown.Error.Contains("unknown argument 'unused'") && unknown.Error.Contains("Accepted: offset, limit")
+            && unknown.ResultText == null && FixtureTools.Calls == before, "Safe tool ran with an unknown argument: " + unknown.Error);
+        var typo = Invoke("GetPagingFixture", JNode.Obj(("offs", JNode.Num(1))));
+        Assert(typo.ErrorCode == -32602 && typo.Error.Contains("did you mean 'offset'") && FixtureTools.Calls == before, "Safe tool typo lacks did-you-mean: " + typo.Error);
+        var caseVariant = Invoke("GetPagingFixture", JNode.Obj(("Offset", JNode.Num(5))));
+        Assert(caseVariant.Error == null && FixtureTools.NativeOffset == 5 && FixtureTools.Calls == before + 1, "Safe tool rejected a case variant");
+        var duplicate = Invoke("GetPagingFixture", JNode.Obj(("offset", JNode.Num(1)), ("Offset", JNode.Num(2))));
+        Assert(duplicate.ErrorCode == -32602 && FixtureTools.Calls == before + 1, "Safe tool accepted two spellings of one argument");
+        var wrapped = Invoke("ExecuteUnityTool", Envelope("GetPagingFixture", JNode.Obj(("unused", JNode.Str("value")))));
+        Assert(wrapped.ErrorCode == -32602 && wrapped.Error.Contains("unknown argument 'unused'") && FixtureTools.Calls == before + 1,
+            "wrapped Safe tool ran with an unknown argument");
+        var notObject = Invoke("GetPagingFixture", JNode.Num(3));
+        Assert(notObject.ErrorCode == -32602 && FixtureTools.Calls == before + 1, "Safe tool ran with non-object arguments");
+        var noArgs = Invoke("GetPagingShortFixture", JNode.Obj(("x", JNode.Num(1))));
+        Assert(noArgs.ErrorCode == -32602 && noArgs.Error.Contains("This tool takes no arguments."), "argument-less tool message: " + noArgs.Error);
+        Assert(Invoker.SuggestArgument(new[] { "titleContains", "matchIndex", "waitForRepaint" }, "windowTitle") == "titleContains", "windowTitle hint");
+        Assert(Invoker.SuggestArgument(new[] { "goName", "componentType" }, "gameObjectName") == "goName", "gameObjectName hint");
+        Assert(Invoker.SuggestArgument(new[] { "componentTypeName" }, "componentType") == "componentTypeName", "componentType hint");
+        Assert(Invoker.SuggestArgument(new[] { "query", "limit", "offset" }, "limt") == "limit", "limt hint");
+        Assert(Invoker.SuggestArgument(new[] { "offset", "limit" }, "") == null && Invoker.SuggestArgument(new[] { "offset", "limit" }, "zzz") == null, "loose hint");
+        string empty = Invoker.DescribeUnknownArguments("Fixture", new[] { "" }, new[] { "offset" });
+        Assert(empty == "Fixture received an unknown argument ''. Accepted: offset.", "empty key message: " + empty);
     }
     static void Validation()
     {
@@ -145,6 +173,47 @@ internal static class Program
             Assert(ListenerThreadTools.Match("ReadUnityToolResultPage", duplicate, out string duplicateError) == null && duplicateError != null,
                 "fast reader accepted duplicate case variants: " + key);
         }
+
+        // #35: the ExecuteUnityTool envelope is checked whatever the target's Risk, on every path.
+        var extraEnvelope = JNode.Obj(("name", JNode.Str("GetPagingFixture")), ("arguments", JNode.Obj()), ("offset", JNode.Num(3)));
+        int beforeEnvelope = FixtureTools.Calls;
+        var envelopeFailure = Invoke("ExecuteUnityTool", extraEnvelope);
+        Assert(envelopeFailure.ErrorCode == -32602 && envelopeFailure.Error.Contains("inside 'arguments'") && envelopeFailure.Error.Contains("unknown argument 'offset'")
+            && FixtureTools.Calls == beforeEnvelope, "Safe target ran with an extra envelope key: " + envelopeFailure.Error);
+        Assert(ListenerThreadTools.Match("ExecuteUnityTool", extraEnvelope, out string envelopeError) == null && envelopeError != null
+            && envelopeError.Contains("inside 'arguments'"), "listener accepted an extra envelope key");
+        var caseEnvelope = Invoke("ExecuteUnityTool", JNode.Obj(("Name", JNode.Str("GetPagingFixture")), ("arguments", JNode.Obj())));
+        Assert(caseEnvelope.ErrorCode == -32602 && caseEnvelope.Error.Contains("did you mean 'name'") && FixtureTools.Calls == beforeEnvelope,
+            "envelope case variant lacks did-you-mean: " + caseEnvelope.Error);
+        var nullArguments = Invoke("ExecuteUnityTool", JNode.Obj(("name", JNode.Str("GetPagingShortFixture")), ("arguments", JNode.NullNode)));
+        Assert(nullArguments.Error == null && nullArguments.ResultText == "short", "arguments:null was not treated as no arguments");
+
+        var longKey = Invoke("GetPagingFixture", JNode.Obj((new string('u', 30000), JNode.Str("unused"))));
+        Assert(longKey.ErrorCode == -32602 && !longKey.Error.Contains(new string('u', 97)) && FixtureTools.Calls == beforeEnvelope,
+            "unknown-key rejection echoed an unbounded key");
+        var many = JNode.Obj();
+        for (int i = 0; i < 50; i++) many.AsObject["unknown" + i] = JNode.Num(i);
+        var manyFailure = Invoke("GetPagingFixture", many);
+        Assert(manyFailure.ErrorCode == -32602 && manyFailure.Error.Contains("and 45 more") && !manyFailure.Error.Contains("unknown49"),
+            "unknown-key rejection listed every key: " + manyFailure.Error);
+    }
+
+    static void MutationBinding()
+    {
+        FixtureTools.Changes = 0;
+        var unknown = Invoke("ExecuteUnityTool", Envelope("SetPagingFixture", JNode.Obj(("valu", JNode.Num(1)))));
+        Assert(unknown.ErrorCode == -32602 && unknown.Error.Contains("valu") && unknown.Error.Contains("Accepted: value") && FixtureTools.Changes == 0,
+            "unknown mutation argument fell back to the default and invoked the tool");
+        var duplicate = Invoke("SetPagingFixture", JNode.Obj(("value", JNode.Num(1)), ("Value", JNode.Num(2))));
+        Assert(duplicate.ErrorCode == -32602 && duplicate.Error.Contains("Pass 'value' once") && FixtureTools.Changes == 0,
+            "competing spellings of one argument invoked the mutation");
+        var malformed = Invoke("ExecuteUnityTool", Envelope("SetPagingFixture", JNode.Num(1)));
+        Assert(malformed.ErrorCode == -32602 && FixtureTools.Changes == 0, "non-object arguments invoked the mutation with defaults");
+        var misplaced = Invoke("ExecuteUnityTool", JNode.Obj(("name", JNode.Str("SetPagingFixture")), ("value", JNode.Num(4))));
+        Assert(misplaced.ErrorCode == -32602 && misplaced.Error.Contains("inside 'arguments'") && FixtureTools.Changes == 0,
+            "misplaced wrapper argument invoked the mutation with defaults");
+        var valid = Invoke("SetPagingFixture", JNode.Obj(("Value", JNode.Num(8))));
+        Assert(valid.Error == null && valid.ResultText == "8" && FixtureTools.Changes == 1, "case-insensitive mutation argument failed");
     }
     static void AsyncImagesErrors()
     {
@@ -166,6 +235,7 @@ internal static class Program
         {
             var failure = Invoke("GetPagingFailureFixture");
             Assert(failure.ErrorCode == -32000 && JNode.Parse(failure.Error)["page"]["hasMore"].AsBool, "exception error not bounded");
+            Assert(failure.ToolFailure["tool"].AsString == "GetPagingFailureFixture", "tool failure metadata missing from exception");
             Assert(eventError.Length > 20000, "error UI event lost original text");
             Assert(JoinPages(failure.Error, args => Invoke("ReadUnityToolResultPage", args).ResultText) == eventError, "error continuation is lossy");
             var pending = new PendingCall("Fixture", JNode.Obj()); pending.SetError("message", new string('d', 30000), -32603);
@@ -173,19 +243,177 @@ internal static class Program
         }
         finally { AgentMCPServer.OnCallFinish -= finish; }
     }
+    static void ClientWaitClamp()
+    {
+        // #33: the single cap on a blocking wait, and the note that explains a cut.
+        Assert(ClientWait.MaxSeconds == 50, "client wait cap is not 50 s");
+        Assert(ClientWait.Clamp(90, "waitSeconds", "Call again.", out string note) == 50 && note != null
+            && note.StartsWith("note: ") && note.Contains("waitSeconds=90") && note.Contains("capped at 50 s") && note.EndsWith("Call again."),
+            "90 s was not capped at 50 with a note: " + note);
+        Assert(ClientWait.Clamp(50, "waitSeconds", "Call again.", out note) == 50 && note == null, "50 s was cut or noted: " + note);
+        Assert(ClientWait.Clamp(-5, "waitSeconds", "Call again.", out note) == 0 && note == null, "negative wait not 0 without note: " + note);
+        Assert(ClientWait.Clamp(0, "waitSeconds", "Call again.", out note) == 0 && note == null, "0 s wait changed: " + note);
+        Assert(ClientWait.Clamp(50, "timeoutSeconds", "Call again.", out note, 47) == 47 && note != null
+            && note.Contains("timeoutSeconds=50") && note.Contains("capped at 47 s") && note.Contains("longer than 50 s"),
+            "budget 47 did not cap 50 at 47 with a note: " + note);
+        Assert(ClientWait.Clamp(47, "timeoutSeconds", "", out note, 47) == 47 && note == null, "request equal to budget was noted: " + note);
+        Assert(ClientWait.Clamp(10, "timeoutSeconds", "Call again.", out note, -3) == 0 && note != null, "negative budget not treated as 0: " + note);
+        Assert(ClientWait.Clamp(90, "waitSeconds", "", out note) == 50 && note != null && !note.EndsWith(" "), "empty hint left trailing space: " + note);
+    }
     static void FastRoutes()
     {
-        foreach (string name in new[] { "GetEditorState", "GetUIActionResult", "GetIMGUIInspectionResult", "AnswerModalDialog", "ListModalAutoAnswers", "GetVRChatBuildTestResult" })
+        foreach (string name in new[] { "GetEditorState", "GetUIActionResult", "GetIMGUIInspectionResult", "AnswerModalDialog", "ListModalAutoAnswers", "GetVRChatBuildTestResult", "GetVRChatAvatarUploadResult", "GetVRChatWorldUploadResult", "GetJobResult" })
         {
             var direct = ListenerThreadTools.Match(name, JNode.Obj(), out string error);
             Assert(error == null && JNode.Parse(direct())["page"]["returned"].AsInt == 50, "fast default unbounded: " + name);
             var wrapped = ListenerThreadTools.Match("ExecuteUnityTool", Envelope(name, limit: 2), out error);
             Assert(error == null && JNode.Parse(wrapped())["page"]["returned"].AsInt == 2, "fast wrapped custom limit ignored: " + name);
         }
+        // #35: listener-thread tools reject keys they do not read, direct and wrapped.
+        var bogus = JNode.Obj(("bogus", JNode.Num(1)));
+        foreach (string name in new[] { "GetEditorState", "GetUIActionResult", "GetIMGUIInspectionResult", "AnswerModalDialog", "ListModalAutoAnswers", "GetVRChatBuildTestResult", "GetVRChatAvatarUploadResult", "GetVRChatWorldUploadResult", "GetJobResult" })
+        {
+            int beforeModal = ModalDialogTools.Calls;
+            Assert(ListenerThreadTools.Match(name, bogus, out string error) == null && error != null && error.Contains("unknown argument 'bogus'")
+                && ModalDialogTools.Calls == beforeModal, "fast tool accepted an unknown argument: " + name);
+            Assert(ListenerThreadTools.Match("ExecuteUnityTool", Envelope(name, bogus), out error) == null && error != null && error.Contains("unknown argument 'bogus'")
+                && ModalDialogTools.Calls == beforeModal, "wrapped fast tool accepted an unknown argument: " + name);
+        }
+        // Case variants are accepted and read, like Invoker-bound tools; two spellings of one key are ambiguous.
+        Assert(ListenerThreadTools.Match("GetJobResult", JNode.Obj(("JobId", JNode.Str("x")), ("WAITSECONDS", JNode.Num(3))), out string caseError) != null && caseError == null
+            && ScriptJobTools.LastJob == "x" && ScriptJobTools.LastWait == 3, "fast case variant was not read: " + caseError);
+        Assert(ListenerThreadTools.Match("ExecuteUnityTool", Envelope("GetJobResult", JNode.Obj(("JOBID", JNode.Str("y")))), out caseError) != null && caseError == null
+            && ScriptJobTools.LastJob == "y", "wrapped fast case variant was not read: " + caseError);
+        // #33: the avatar upload result is answered off the main thread with its own arguments, direct and wrapped.
+        Assert(ListenerThreadTools.Match("GetVRChatAvatarUploadResult", JNode.Obj(("jobId", JNode.Str("avatarupload-1")), ("waitSeconds", JNode.Num(50))), out string uploadError) != null
+            && uploadError == null && VRChatUploadTools.LastJob == "avatarupload-1" && VRChatUploadTools.LastWait == 50, "upload result route did not read its arguments: " + uploadError);
+        Assert(ListenerThreadTools.Match("ExecuteUnityTool", Envelope("GetVRChatAvatarUploadResult", JNode.Obj(("waitSeconds", JNode.Str("7")))), out uploadError) != null
+            && uploadError == null && VRChatUploadTools.LastJob == "" && VRChatUploadTools.LastWait == 7, "wrapped upload result route did not read its arguments: " + uploadError);
+        Assert(ListenerThreadTools.Match("GetVRChatAvatarUploadResult", JNode.Obj(("jobid", JNode.Str("x")), ("waitSecs", JNode.Num(1))), out uploadError) == null
+            && uploadError != null && uploadError.Contains("did you mean 'waitSeconds'"), "upload result route accepted an unknown argument: " + uploadError);
+        Assert(VRChatUploadTools.LastKind == "avatar", "avatar upload result routed to the world reader");
+        Assert(ListenerThreadTools.Match("GetVRChatWorldUploadResult", JNode.Obj(("jobId", JNode.Str("worldupload-1")), ("waitSeconds", JNode.Num(50))), out uploadError) != null
+            && uploadError == null && VRChatUploadTools.LastKind == "world" && VRChatUploadTools.LastJob == "worldupload-1" && VRChatUploadTools.LastWait == 50,
+            "world upload result route did not read its arguments: " + uploadError);
+        Assert(ListenerThreadTools.Match("ExecuteUnityTool", Envelope("GetVRChatWorldUploadResult", JNode.Obj(("JobId", JNode.Str("w")))), out uploadError) != null
+            && uploadError == null && VRChatUploadTools.LastKind == "world" && VRChatUploadTools.LastJob == "w" && VRChatUploadTools.LastWait == 0,
+            "wrapped world upload result route did not read its arguments: " + uploadError);
+        Assert(ListenerThreadTools.Match("GetJobResult", JNode.Obj(("jobId", JNode.Str("x")), ("JobId", JNode.Str("y"))), out string ambiguousError) == null
+            && ambiguousError != null && ambiguousError.Contains("ambiguous"), "fast duplicate case variants accepted: " + ambiguousError);
+        Assert(ListenerThreadTools.Match("ExecuteUnityTool", Envelope("GetJobResult", JNode.Obj(("jobId", JNode.Str("x")), ("JobId", JNode.Str("y")))), out ambiguousError) == null
+            && ambiguousError != null && ambiguousError.Contains("ambiguous"), "wrapped fast duplicate case variants accepted: " + ambiguousError);
+        Assert(ListenerThreadTools.Match("GetJobResult", JNode.Obj(("jobld", JNode.Str("x"))), out string typoError) == null && typoError.Contains("did you mean 'jobId'"),
+            "fast typo lacks did-you-mean: " + typoError);
+        Assert(ListenerThreadTools.Match("GetJobResult", JNode.Obj(("jobId", JNode.Str("x")), ("waitSeconds", JNode.Num(0))), out string validError) != null && validError == null,
+            "fast tool rejected its own arguments");
+        var badWrapped = Envelope("GetJobResult"); badWrapped.AsObject["arguments"] = JNode.Num(5);
+        Assert(ListenerThreadTools.Match("ExecuteUnityTool", badWrapped, out string badWrappedError) == null && badWrappedError != null, "wrapped non-object arguments accepted");
+        int modalBefore = ModalDialogTools.Calls;
+        var modalCase = ListenerThreadTools.Match("AnswerModalDialog", JNode.Obj(("dryrun", JNode.Bool(true))), out string modalError);
+        Assert(modalCase != null && modalError == null, "modal case variant rejected: " + modalError);
+        modalCase();
+        Assert(ModalDialogTools.Calls == modalBefore + 1 && ModalDialogTools.LastDryRun, "modal case variant 'dryrun' was not read as dryRun");
+        Assert(ListenerThreadTools.Match("AnswerModalDialog", JNode.Obj(("DryRun", JNode.Num(1))), out modalError) == null
+            && modalError != null && modalError.Contains("'dryRun' must be a boolean"), "modal case variant skipped type check: " + modalError);
+        Assert(ListenerThreadTools.Match("AnswerModalDialog", JNode.Obj(("dryRun", JNode.Bool(true)), ("dryrun", JNode.Bool(false))), out modalError) == null
+            && modalError != null && modalError.Contains("ambiguous") && ModalDialogTools.Calls == modalBefore + 1, "modal duplicate case variants accepted: " + modalError);
+        Assert(ListenerThreadTools.Match("AnswerModalDialog", JNode.Obj(("titleContains", JNode.Str("x")), ("windowTitle", JNode.Str("y"))), out modalError) == null
+            && modalError.Contains("did you mean 'titleContains'"), "modal unknown key lacks did-you-mean: " + modalError);
+
         string initial = ListenerThreadTools.Match("GetEditorState", JNode.Obj())();
         int before = FixtureTools.Calls;
         Assert(JoinPages(initial, args => ListenerThreadTools.Match("ReadUnityToolResultPage", args)()) == FixtureTools.LongText && FixtureTools.Calls == before,
             "fast continuation reran action or lost text");
+    }
+    // #36: unambiguous target-argument aliases are read as the tool's own target parameter, with an Info line.
+    static string Text(PendingCall call)
+    {
+        Assert(call.Error == null, "alias call failed: " + call.Error);
+        string text = call.ResultText;
+        // Short results come back verbatim; long ones as a page object.
+        return text.StartsWith("{", StringComparison.Ordinal) ? JNode.Parse(text)["text"].AsString : text;
+    }
+    static void TargetAliases()
+    {
+        const string infoGo = "Info: 'gameObjectName' was read as 'goName'.";
+        foreach (bool wrapped in new[] { false, true })
+        {
+            Func<string, JNode, PendingCall> call = (name, args) => wrapped ? Invoke("ExecuteUnityTool", Envelope(name, args)) : Invoke(name, args);
+            string text = Text(call("GetAliasTargetFixture", JNode.Obj(("gameObjectName", JNode.Str("Cube")))));
+            Assert(text.StartsWith(infoGo + "\n\n", StringComparison.Ordinal) && text.EndsWith("go=Cube", StringComparison.Ordinal), "gameObjectName alias: " + text);
+            text = Text(call("GetAliasTargetFixture", JNode.Obj(("name", JNode.Str("Cube")), ("depth", JNode.Num(1)))));
+            Assert(text.StartsWith("Info: 'name' was read as 'goName'.", StringComparison.Ordinal) && text.Contains("go=Cube"), "name alias: " + text);
+            text = Text(call("GetAliasTargetFixture", JNode.Obj(("GameObject", JNode.Str("Cube")))));
+            Assert(text.StartsWith("Info: 'GameObject' was read as 'goName'.", StringComparison.Ordinal) && text.Contains("go=Cube"), "case-variant alias: " + text);
+            Assert(Text(call("GetAliasTargetFixture", JNode.Obj(("goName", JNode.Str("Cube"))))) == "go=Cube", "canonical name gained an Info line");
+        }
+
+        // The target was also given: the alias stays unknown and is hinted at the target.
+        var both = Invoke("GetAliasTargetFixture", JNode.Obj(("goName", JNode.Str("A")), ("name", JNode.Str("B"))));
+        Assert(both.ErrorCode == -32602 && both.Error.Contains("'name' (did you mean 'goName'?)") && !both.Error.Contains("Info:"), "alias next to its target: " + both.Error);
+        // Two aliases at once: neither is chosen.
+        var twoAliases = Invoke("GetAliasTargetFixture", JNode.Obj(("objectName", JNode.Str("A")), ("gameObject", JNode.Str("B"))));
+        Assert(twoAliases.ErrorCode == -32602 && twoAliases.Error.Contains("'objectName'") && twoAliases.Error.Contains("'gameObject'")
+            && !twoAliases.Error.Contains("Info:"), "two aliases were rebound: " + twoAliases.Error);
+        // A rebind followed by a bind error still says what was read as what.
+        var withUnknown = Invoke("GetAliasTargetFixture", JNode.Obj(("gameObjectName", JNode.Str("A")), ("bogus", JNode.Num(1))));
+        Assert(withUnknown.ErrorCode == -32602 && withUnknown.Error.StartsWith(infoGo, StringComparison.Ordinal) && withUnknown.Error.Contains("unknown argument 'bogus'"),
+            "rebind before an unknown key: " + withUnknown.Error);
+
+        // 'name' is a target only on the allow-list (SelectGameObject), never on a creation tool.
+        string selected = Text(Invoke("SelectGameObject", JNode.Obj(("gameObjectName", JNode.Str("Cube")))));
+        Assert(selected == "Info: 'gameObjectName' was read as 'name'.\n\nselected=Cube", "SelectGameObject alias: " + selected);
+        var selectBoth = Invoke("SelectGameObject", JNode.Obj(("goName", JNode.Str("A")), ("gameObjectName", JNode.Str("B"))));
+        Assert(selectBoth.ErrorCode == -32602 && selectBoth.Error.Contains("did you mean 'name'"), "SelectGameObject two aliases: " + selectBoth.Error);
+        int creates = SceneTools.Creates;
+        var create = Invoke("CreateGameObject", JNode.Obj(("gameObjectName", JNode.Str("X"))));
+        Assert(create.ErrorCode == -32602 && !create.Error.Contains("Info:") && SceneTools.Creates == creates, "creation name was treated as a target: " + create.Error);
+        Assert(Text(Invoke("CreateGameObject", JNode.Obj(("name", JNode.Str("X"))))) == "created=X" && SceneTools.Creates == creates + 1, "CreateGameObject(name) broke");
+
+        // Two targets of one family: no rebinding.
+        var twoTargets = Invoke("GetAliasTwoTargetFixture", JNode.Obj(("name", JNode.Str("X"))));
+        Assert(twoTargets.ErrorCode == -32602 && !twoTargets.Error.Contains("Info:"), "two-target tool rebound: " + twoTargets.Error);
+
+        // Two families at once on a mutating (Caution) tool.
+        string avatar = Text(Invoke("SetAliasAvatarFixture", JNode.Obj(("avatarName", JNode.Str("Av")), ("goName", JNode.Str("G")))));
+        Assert(avatar == "Info: 'goName' was read as 'gameObjectName'.\nInfo: 'avatarName' was read as 'avatarRootName'.\n\nav=Av;go=G", "avatar + go aliases: " + avatar);
+        string window = Text(Invoke("CaptureAliasWindowFixture", JNode.Obj(("windowTitle", JNode.Str("Inspector")))));
+        Assert(window == "Info: 'windowTitle' was read as 'titleContains'.\n\nwin=Inspector", "window alias: " + window);
+
+        // DescribeUnityTool lists the aliases only for a single target.
+        string described = Handlers.ImplDescribeTool("GetAliasTargetFixture");
+        Assert(described.Contains("- `goName` (String) =  (also accepted: gameObjectName, name, gameObject, objectName)"), "Describe aliases: " + described);
+        Assert(!Handlers.ImplDescribeTool("CreateGameObject").Contains("also accepted"), "Describe offered aliases for a creation name");
+        Assert(!Handlers.ImplDescribeTool("GetAliasTwoTargetFixture").Contains("also accepted"), "Describe offered aliases for two targets");
+        Assert(Handlers.ImplDescribeTool("SetAliasAvatarFixture").Contains("`avatarRootName` (String) *(required)* (also accepted: avatarName, avatarGoName)"), "Describe avatar aliases");
+        Assert(Handlers.ImplDescribeTool("SelectGameObject").Contains("(also accepted: gameObjectName, goName, gameObject, objectName)"), "Describe allow-listed name aliases");
+
+        // The table itself.
+        Assert(!TargetArgumentAliases.IsTarget("MochiFitterCatalogTools", "CheckMochiFitterSupport", "avatarName"), "catalogue search treated as a target");
+        Assert(TargetArgumentAliases.IsTarget("SceneTools", "SetTransform", "name") && !TargetArgumentAliases.IsTarget("SceneTools", "CreateGameObject", "name"), "name allow-list");
+        Assert(TargetArgumentAliases.Rebind("HierarchyTools", "GetHierarchyTree", new[] { "name", "maxDepth", "gameObjectName" }, new[] { "goName" }, out string treeInfo).Count == 0 && treeInfo == null,
+            "GetHierarchyTree has two targets and must not rebind");
+        Assert(TargetArgumentAliases.Rebind("SceneTools", "SetTransform", new[] { "name", "posX" }, new[] { "gameObjectName" }, out string legacyInfo).Count == 0 && legacyInfo == null,
+            "legacy alias produced an Info line");
+
+        // AnswerModalDialog is answered on the listener thread: same table there.
+        int modalBefore = ModalDialogTools.Calls;
+        var direct = ListenerThreadTools.Match("AnswerModalDialog", JNode.Obj(("windowTitleContains", JNode.Str("Save"))), out string modalError);
+        Assert(direct != null && modalError == null, "modal alias rejected: " + modalError);
+        string page = direct();
+        Assert(ModalDialogTools.Calls == modalBefore + 1 && ModalDialogTools.LastTitle == "Save", "modal alias not read as titleContains");
+        Assert(JNode.Parse(page)["text"].AsString.StartsWith("Info: 'windowTitleContains' was read as 'titleContains'.\n\n", StringComparison.Ordinal), "modal alias Info line missing");
+        ModalDialogTools.LastTitle = null;
+        var wrappedModal = ListenerThreadTools.Match("ExecuteUnityTool", Envelope("AnswerModalDialog", JNode.Obj(("windowTitle", JNode.Str("Save")), ("dryRun", JNode.Bool(true)))), out modalError);
+        Assert(wrappedModal != null && modalError == null, "wrapped modal alias rejected: " + modalError);
+        page = wrappedModal();
+        Assert(ModalDialogTools.LastTitle == "Save" && ModalDialogTools.LastDryRun && JNode.Parse(page)["text"].AsString.StartsWith("Info: 'windowTitle' was read as 'titleContains'.", StringComparison.Ordinal),
+            "wrapped modal alias not read");
+        Assert(ListenerThreadTools.Match("AnswerModalDialog", JNode.Obj(("titleContains", JNode.Str("A")), ("windowTitle", JNode.Str("B"))), out modalError) == null
+            && modalError != null && modalError.Contains("unknown argument 'windowTitle'"), "modal alias next to titleContains accepted: " + modalError);
+        Assert(ListenerThreadTools.Match("AnswerModalDialog", JNode.Obj(("windowTitle", JNode.Num(3))), out modalError) == null
+            && modalError != null && modalError.StartsWith("Info: 'windowTitle' was read as 'titleContains'.\n\n", StringComparison.Ordinal)
+            && modalError.Contains("'titleContains' must be a string"), "modal alias skipped type check or lost Info line: " + modalError);
     }
     static void ErrorPageAuthenticity()
     {
@@ -233,6 +461,61 @@ internal static class Program
         finally { AgentSettings.MCPServerExposeRisk = AjisaiFlow.UnityAgent.SDK.ToolRisk.Dangerous; }
         Assert(ListenerThreadTools.Match("ReadUnityToolResultPage", args, out enabledError) != null && enabledError == null, "risk restoration did not reenable reader");
     }
+    static void RiskLimitMessages()
+    {
+        ToolRisk Resolve(AgentToolAttribute attr, string method, bool external, out ToolRegistry.ToolRiskOrigin origin, out string prefix)
+            => ToolRegistry.ResolveRisk(attr, method, external, out origin, out prefix);
+        Assert(Resolve(new AgentToolAttribute("x"), "RunEditorScript", false, out var origin, out var prefix) == ToolRisk.Dangerous
+            && origin == ToolRegistry.ToolRiskOrigin.NamePrefix && prefix == "Run", "Run prefix origin");
+        Assert(Resolve(new AgentToolAttribute("x"), "TriggerNDMFManualBake", false, out origin, out prefix) == ToolRisk.Dangerous
+            && origin == ToolRegistry.ToolRiskOrigin.NamePrefix && prefix == "Trigger", "Trigger prefix origin");
+        Assert(Resolve(new AgentToolAttribute("x"), "BatchDeleteFoo", false, out origin, out prefix) == ToolRisk.Dangerous
+            && origin == ToolRegistry.ToolRiskOrigin.NamePrefix && prefix == "BatchDelete", "BatchDelete prefix origin");
+        Assert(Resolve(new AgentToolAttribute("x"), "GetFoo", false, out origin, out prefix) == ToolRisk.Safe
+            && origin == ToolRegistry.ToolRiskOrigin.NamePrefix && prefix == "Get", "Get prefix origin");
+        Assert(Resolve(new AgentToolAttribute("x"), "MakeFoo", false, out origin, out prefix) == ToolRisk.Caution
+            && origin == ToolRegistry.ToolRiskOrigin.Default && prefix == null, "default origin");
+        Assert(Resolve(new AgentToolAttribute("x") { Risk = ToolRisk.Dangerous }, "MakeFoo", false, out origin, out prefix) == ToolRisk.Dangerous
+            && origin == ToolRegistry.ToolRiskOrigin.Explicit && prefix == null, "explicit Dangerous origin");
+        Assert(Resolve(new AgentToolAttribute("x") { Risk = ToolRisk.Caution, RiskExplicit = true }, "DeleteKey", false, out origin, out prefix) == ToolRisk.Caution
+            && origin == ToolRegistry.ToolRiskOrigin.Explicit && prefix == null, "RiskExplicit Caution origin");
+        Assert(Resolve(new AgentToolAttribute("x"), "RunX", true, out origin, out prefix) == ToolRisk.Caution
+            && origin == ToolRegistry.ToolRiskOrigin.External && prefix == null, "external origin");
+        Assert(ToolRegistry.ClassifyByMethodName("RunEditorScript") == ToolRisk.Dangerous && ToolRegistry.ClassifyByMethodName("MakeFoo") == ToolRisk.Caution,
+            "single-argument classifier changed");
+
+        var info = new ToolRegistry.ToolInfo { resolvedRisk = ToolRisk.Dangerous, riskOrigin = ToolRegistry.ToolRiskOrigin.NamePrefix, riskPrefix = "Run" };
+        string text = MCPRiskLimit.Rejection("RunEditorScript", info, ToolRisk.Caution);
+        Assert(text.StartsWith("Tool 'RunEditorScript' has risk level Dangerous (name prefix 'Run'), which exceeds the MCP expose limit (Caution).\n", StringComparison.Ordinal),
+            "rejection first line: " + text);
+        foreach (var part in new[] { "'MCPServerExposeRisk'", "UnityAgent_MCPServerExposeRisk", "to Dangerous", "公開するツールのリスク上限", "Max risk of exposed tools",
+            "MCP Settings", "do not change it without asking" })
+            Assert(text.Contains(part), "rejection lacks " + part);
+        Assert(MCPRiskLimit.Reason(new ToolRegistry.ToolInfo { riskOrigin = ToolRegistry.ToolRiskOrigin.Explicit }) == "explicit"
+            && MCPRiskLimit.Reason(new ToolRegistry.ToolInfo { riskOrigin = ToolRegistry.ToolRiskOrigin.External }) == "external tool attribute"
+            && MCPRiskLimit.Reason(new ToolRegistry.ToolInfo()) == "default", "risk reasons");
+
+        var registered = ToolRegistry.GetAllTools().Single(t => t.method.Name == "GetPagingFixture");
+        Assert(registered.riskOrigin == ToolRegistry.ToolRiskOrigin.Explicit && registered.riskPrefix == null, "registry did not record risk origin");
+
+        var resultArgs = JNode.Obj(("resultId", JNode.Str("unknown")));
+        AgentSettings.MCPServerExposeRisk = (ToolRisk)(-1);
+        try
+        {
+            string describe = Handlers.ImplDescribeTool("GetPagingFixture");
+            Assert(describe.StartsWith("Error: Tool 'GetPagingFixture' has risk level Safe (explicit)", StringComparison.Ordinal)
+                && describe.Contains("MCPServerExposeRisk"), "Describe rejection: " + describe);
+            var call = Invoke("GetPagingFixture");
+            Assert(call.ErrorCode == -32000 && call.Error.Contains("Tool 'GetPagingFixture' has risk level Safe (explicit)")
+                && call.Error.Contains("MCPServerExposeRisk") && call.Error.Contains("do not change it without asking"), "Execute rejection: " + call.Error);
+            Assert(call.ErrorReason.StartsWith("Tool 'GetPagingFixture' has risk level Safe (explicit)", StringComparison.Ordinal)
+                && !call.ErrorReason.Contains("\n"), "Execute rejection reason: " + call.ErrorReason);
+            Assert(ListenerThreadTools.Match("ReadUnityToolResultPage", resultArgs, out string error) == null && error != null
+                && error.StartsWith("Tool 'ReadUnityToolResultPage' has risk level Safe (explicit)", StringComparison.Ordinal)
+                && error.Contains("MCPServerExposeRisk"), "listener rejection: " + error);
+        }
+        finally { AgentSettings.MCPServerExposeRisk = ToolRisk.Dangerous; }
+    }
     static void SearchAndSchemas()
     {
         var listing = Handlers.HandleToolsList(JNode.Obj())["tools"].AsArray;
@@ -251,6 +534,21 @@ internal static class Program
         Assert(Handlers.ImplDescribeTool("GetPagingFixture").Contains("arguments.offset/limit") && Handlers.ImplDescribeTool("GetPagingFixture").Contains("ReadUnityToolResultPage"), "Describe omitted paging guidance");
         var noMatches = Handlers.ImplSearchTool("not-a-fixture-name-123", 2, 1);
         Assert(JNode.Parse(noMatches.Substring(noMatches.LastIndexOf("Page: ", StringComparison.Ordinal) + 6))["total"].AsInt == 0, "empty search lost zero-total page");
+
+        // #35: meta tools accept only the keys they read (case-insensitively).
+        var searchTypo = Invoke("SearchUnityTool", JNode.Obj(("query", JNode.Str("fixture")), ("limt", JNode.Num(2))));
+        Assert(searchTypo.ErrorCode == -32602 && searchTypo.Error.Contains("did you mean 'limit'"), "SearchUnityTool typo: " + searchTypo.Error);
+        var describeTypo = Invoke("DescribeUnityTool", JNode.Obj(("tool", JNode.Str("GetPagingFixture"))));
+        Assert(describeTypo.ErrorCode == -32602 && describeTypo.Error.Contains("Accepted: name"), "DescribeUnityTool unknown key: " + describeTypo.Error);
+        var wrappedSearch = Invoke("ExecuteUnityTool", Envelope("SearchUnityTool", JNode.Obj(("q", JNode.Str("x")))));
+        Assert(wrappedSearch.ErrorCode == -32602 && wrappedSearch.Error.Contains("SearchUnityTool"), "wrapped SearchUnityTool unknown key: " + wrappedSearch.Error);
+        var mixedSearch = Invoke("SearchUnityTool", JNode.Obj(("Query", JNode.Str("paging fixture")), ("LIMIT", JNode.Num(2))));
+        Assert(mixedSearch.Error == null && mixedSearch.ResultText.Contains("GetPagingAsyncFixture")
+            && JNode.Parse(mixedSearch.ResultText.Substring(mixedSearch.ResultText.LastIndexOf("Page: ", StringComparison.Ordinal) + 6))["returned"].AsInt == 2,
+            "SearchUnityTool case variants were not read");
+        Assert(Invoke("SearchUnityTool", JNode.Obj(("query", JNode.Str("a")), ("Query", JNode.Str("b")))).ErrorCode == -32602, "SearchUnityTool accepted two spellings");
+        var mixedDescribe = Invoke("DescribeUnityTool", JNode.Obj(("Name", JNode.Str("GetPagingFixture"))));
+        Assert(mixedDescribe.Error == null && mixedDescribe.ResultText.Contains("GetPagingFixture"), "DescribeUnityTool case variant was not read");
     }
     static int Port()
     {
@@ -289,8 +587,19 @@ internal static class Program
             int beforeFast = ModalDialogTools.Calls;
             var invalid = Post(client, "ExecuteUnityTool", Envelope("AnswerModalDialog", limit: 0), false);
             Assert(invalid["error"]["code"].AsInt == -32602 && ModalDialogTools.Calls == beforeFast, "HTTP invalid fast envelope performed mutation");
+            var malformedModal = Post(client, "ExecuteUnityTool", Envelope("AnswerModalDialog", JNode.Obj(("button", JNode.Str("OK")), ("titleContains", JNode.Str("x")), ("windowTitle", JNode.Str("y")))), false);
+            Assert(malformedModal["error"]["code"].AsInt == -32602 && ModalDialogTools.Calls == beforeFast
+                && malformedModal["error"]["data"]["tool"].AsString == "AnswerModalDialog"
+                && malformedModal["error"]["data"]["suggestions"].Count > 0, "HTTP malformed modal request lost diagnostics or performed mutation");
             var fast = Post(client, "ExecuteUnityTool", Envelope("GetEditorState", limit: 2), false);
             Assert(JNode.Parse(fast["result"]["content"][0]["text"].AsString)["page"]["returned"].AsInt == 2, "HTTP fast result unbounded");
+            var bogus = JNode.Obj(("bogus", JNode.Num(1)));
+            var directBogus = Post(client, "GetEditorState", bogus, false);
+            Assert(directBogus["error"]["code"].AsInt == -32602 && directBogus["error"]["data"]["tool"].AsString == "GetEditorState",
+                "HTTP fast unknown argument was not rejected during stall: " + directBogus.ToJson());
+            var wrappedBogus = Post(client, "ExecuteUnityTool", Envelope("GetEditorState", bogus), false);
+            Assert(wrappedBogus["error"]["code"].AsInt == -32602 && wrappedBogus["error"]["data"]["tool"].AsString == "GetEditorState",
+                "HTTP wrapped fast unknown argument was not rejected during stall: " + wrappedBogus.ToJson());
             AgentSettings.DisabledTool = "ReadUnityToolResultPage";
             Assert(Post(client, "ReadUnityToolResultPage", startupArgs, false)["error"]["code"].AsInt == -32000, "HTTP direct disabled reader allowed during stall");
             Assert(Post(client, "ExecuteUnityTool", Envelope("ReadUnityToolResultPage", startupArgs), false)["error"]["code"].AsInt == -32000, "HTTP wrapped disabled reader allowed during stall");
@@ -301,10 +610,12 @@ internal static class Program
             AgentSettings.MCPServerExposeRisk = AjisaiFlow.UnityAgent.SDK.ToolRisk.Dangerous;
             EditorStateTools.Throw = true;
             var failure = Post(client, "ExecuteUnityTool", Envelope("GetEditorState", limit: 1, maxChars: 1024), false);
-            var errorPage = JNode.Parse(failure["error"]["data"].AsString);
-            Assert(failure["error"]["code"].AsInt == -32603 && errorPage["page"]["limit"].AsInt == 1
+            var result = failure["result"];
+            var errorPage = JNode.Parse(result["structuredContent"]["detail"].AsString);
+            Assert(result["isError"].AsBool && result["structuredContent"]["tool"].AsString == "GetEditorState"
+                && errorPage["page"]["limit"].AsInt == 1
                 && errorPage["page"]["maxChars"].AsInt == 1024 && errorPage["page"]["returnedChars"].AsInt <= 1024,
-                "HTTP fast exception ignored requested budget or lost RPC error");
+                "HTTP fast exception ignored requested budget or lost tool error");
             EditorStateTools.Throw = false;
         }
         finally { EditorStateTools.Throw = false; AgentSettings.DisabledTool = null; AgentSettings.MCPServerExposeRisk = AjisaiFlow.UnityAgent.SDK.ToolRisk.Dangerous;
@@ -353,6 +664,11 @@ internal static class Program
             Assert(invalid["type"].AsString == "error" && invalid["code"].AsInt == -32602 && ModalDialogTools.Calls == beforeFast, "Bridge invalid fast envelope performed mutation");
             var fast = Send("ExecuteUnityTool", Envelope("GetEditorState", limit: 2), false);
             Assert(JNode.Parse(fast["text"].AsString)["page"]["returned"].AsInt == 2, "Bridge fast result unbounded");
+            var bogus = JNode.Obj(("bogus", JNode.Num(1)));
+            var directBogus = Send("GetEditorState", bogus, false);
+            Assert(directBogus["type"].AsString == "error" && directBogus["code"].AsInt == -32602, "Bridge fast unknown argument was not rejected during stall: " + directBogus.ToJson());
+            var wrappedBogus = Send("ExecuteUnityTool", Envelope("GetEditorState", bogus), false);
+            Assert(wrappedBogus["type"].AsString == "error" && wrappedBogus["code"].AsInt == -32602, "Bridge wrapped fast unknown argument was not rejected during stall: " + wrappedBogus.ToJson());
             AgentSettings.DisabledTool = "ReadUnityToolResultPage";
             Assert(Send("ReadUnityToolResultPage", startupArgs, false)["code"].AsInt == -32000, "Bridge direct disabled reader allowed during stall");
             Assert(Send("ExecuteUnityTool", Envelope("ReadUnityToolResultPage", startupArgs), false)["code"].AsInt == -32000, "Bridge wrapped disabled reader allowed during stall");
@@ -367,9 +683,360 @@ internal static class Program
             Assert(failure["type"].AsString == "error" && failure["code"].AsInt == -32000 && errorPage["page"]["limit"].AsInt == 1
                 && errorPage["page"]["maxChars"].AsInt == 1024 && errorPage["page"]["returnedChars"].AsInt <= 1024,
                 "Bridge fast exception ignored requested budget or became success");
+            Assert(failure["failure"]["tool"].AsString == "GetEditorState", "Bridge fast exception lost execution failure metadata");
             EditorStateTools.Throw = false;
         }
         finally { EditorStateTools.Throw = false; AgentSettings.DisabledTool = null; AgentSettings.MCPServerExposeRisk = AjisaiFlow.UnityAgent.SDK.ToolRisk.Dangerous;
             MainThreadWatchdog.Stalled = false; bridge.Disconnect("test-end"); peer.socket.Dispose(); }
+    }
+    // ─── #37 call ledger ───
+    static string Field(string text, string key)
+    {
+        foreach (string line in text.Split('\n'))
+            if (line.StartsWith(key + ": ", StringComparison.Ordinal)) return line.Substring(key.Length + 2);
+        return null;
+    }
+    static string StateOf(string text) => Field(text, "state")?.Split(' ')[0];
+    static JNode WithDetach(JNode envelope, JNode seconds) { envelope.AsObject["detachAfterSeconds"] = seconds; return envelope; }
+    static void CallLedger()
+    {
+        try { LedgerUnit(); LedgerEnvelope(); LedgerHttp(); LedgerBridge(); }
+        finally
+        {
+            ToolCallLedger.ResetForTests();
+            AgentMCPServer.CallTimeoutMs = 120_000;
+            LedgerFixtureTools.Release = false;
+            MainThreadWatchdog.Stalled = false;
+        }
+    }
+    static void LedgerUnit()
+    {
+        ToolCallLedger.ResetForTests();
+        string id = ToolCallLedger.NewCallId();
+        Assert(System.Text.RegularExpressions.Regex.IsMatch(id, @"^c\d{18,}-\d+$"), "callId shape differs from the Bridge's: " + id);
+        long nanos = long.Parse(id.Substring(1, id.IndexOf('-') - 1));
+        long nowNanos = (DateTime.UtcNow.Ticks - new DateTime(1970, 1, 1, 0, 0, 0, DateTimeKind.Utc).Ticks) * 100;
+        Assert(Math.Abs(nowNanos - nanos) < 60_000_000_000L, "callId is not Unix nanoseconds");
+        Assert(ToolCallLedger.NewCallId() != ToolCallLedger.NewCallId(), "callIds repeat");
+        Assert(ToolCallLedger.Register("", "X", "inproc", 0) == null && ToolCallLedger.Register(null, "X", "inproc", 0) == null, "empty id registered");
+
+        // State names: a caller that timed out vs one that detached.
+        var timedOut = ToolCallLedger.Register("u-timeout", "Bake", "inproc", 2);
+        Assert(ToolCallLedger.TryStart(timedOut), "start refused");
+        Assert(ToolCallLedger.StopWaiting(timedOut, ToolCallLedger.StopReason.Timeout, true) == ToolCallLedger.CallState.Running, "timeout aborted a running call");
+        ToolCallLedger.CompleteSuccess(timedOut, "baked", null, null, null);
+        Assert(ToolCallLedger.StateName(timedOut) == "timed_out_then_succeeded", "timed-out success name: " + ToolCallLedger.StateName(timedOut));
+        ToolCallLedger.CompleteError(timedOut, "late", null, -32000, null);
+        Assert(ToolCallLedger.StateName(timedOut) == "timed_out_then_succeeded", "second outcome replaced the first");
+        var failedLate = ToolCallLedger.Register("u-fail", "Bake", "bridge", 2);
+        ToolCallLedger.TryStart(failedLate);
+        ToolCallLedger.StopWaiting(failedLate, ToolCallLedger.StopReason.ClientGone, false);
+        ToolCallLedger.CompleteError(failedLate, "Error: boom", "detail", -32000, null);
+        string failText = ToolCallLedger.Lookup("u-fail", 0).Text;
+        Assert(StateOf(failText) == "timed_out_then_failed" && failText.Contains("error: Error: boom") && failText.Contains("errorCode: -32000")
+            && failText.Contains("errorData: detail") && failText.Contains("callerStoppedWaiting: client_gone"), "failed lookup: " + failText);
+        var detached = ToolCallLedger.Register("u-detach", "Bake", "inproc", 2);
+        ToolCallLedger.TryStart(detached);
+        ToolCallLedger.StopWaiting(detached, ToolCallLedger.StopReason.Detached, false);
+        ToolCallLedger.StopWaiting(detached, ToolCallLedger.StopReason.Timeout, true);
+        ToolCallLedger.CompleteSuccess(detached, "ok", null, null, null);
+        string detachedText = ToolCallLedger.Lookup("u-detach", 0).Text;
+        Assert(StateOf(detachedText) == "succeeded" && detachedText.Contains("callerStoppedWaiting: detached")
+            && detachedText.EndsWith("--- result ---\nok", StringComparison.Ordinal), "detached lookup: " + detachedText);
+        var toolError = ToolCallLedger.Register("u-toolerror", "Bake", "inproc", 2);
+        ToolCallLedger.TryStart(toolError);
+        ToolCallLedger.CompleteSuccess(toolError, "Error: missing", MCPToolFailure.FromText("Bake", "Error: missing"), null, null);
+        Assert(ToolCallLedger.StateName(toolError) == "failed", "tool failure text was not a failed state");
+
+        // Abort only before start; completion after an abort is ignored.
+        var queued = ToolCallLedger.Register("u-queued", "Delete", "inproc", 2);
+        Assert(ToolCallLedger.StopWaiting(queued, ToolCallLedger.StopReason.Detached, false) == ToolCallLedger.CallState.Queued, "detach aborted a queued call");
+        Assert(ToolCallLedger.StopWaiting(queued, ToolCallLedger.StopReason.Timeout, true) == ToolCallLedger.CallState.CancelledBeforeStart, "timeout did not abort a queued call");
+        Assert(!ToolCallLedger.TryStart(queued), "an aborted call was allowed to start");
+        ToolCallLedger.CompleteSuccess(queued, "ran anyway", null, null, null);
+        string queuedText = ToolCallLedger.Lookup("u-queued", 0).Text;
+        Assert(StateOf(queuedText) == "cancelled_before_start" && !queuedText.Contains("ran anyway") && queuedText.Contains("re-running it is safe"), "abort lookup: " + queuedText);
+        Assert(ToolCallLedger.StopWaiting("missing-id", ToolCallLedger.StopReason.Timeout, true) == "unknown", "unknown detach id");
+        Assert(ToolCallLedger.StopWaiting("u-detach", ToolCallLedger.StopReason.Timeout, true) == "succeeded", "detach of a finished call changed its name");
+
+        // Lookup waits off the main thread until the call finishes.
+        var waited = ToolCallLedger.Register("u-wait", "Bake", "inproc", 2);
+        ToolCallLedger.TryStart(waited);
+        Assert(StateOf(ToolCallLedger.Lookup("u-wait", 0).Text) == "running" && ToolCallLedger.Lookup("u-wait", 0).Text.Contains("Not finished"), "running lookup");
+        var finisher = Task.Run(() => { Thread.Sleep(100); ToolCallLedger.CompleteSuccess(waited, "done", null, new byte[] { 9 }, null); });
+        var clock = Stopwatch.StartNew();
+        var answer = ToolCallLedger.Lookup(" u-wait ", 3000);
+        Assert(StateOf(answer.Text) == "succeeded" && clock.ElapsedMilliseconds < 2500 && answer.ImageBytes?.Length == 1
+            && answer.ImageMimeType == "image/png" && answer.Text.Contains("image: image/png, 1 bytes (attached)"), "waiting lookup: " + answer.Text);
+        finisher.Wait();
+        clock.Restart();
+        Assert(StateOf(ToolCallLedger.Lookup("u-detach", 2000).Text) == "succeeded" && clock.ElapsedMilliseconds < 500, "final call waited");
+
+        // Newest first, and the not-found messages.
+        string list = ToolCallLedger.Lookup("", 0).Text;
+        Assert(list.StartsWith("Recent MCP tool calls (newest first, ", StringComparison.Ordinal)
+            && list.IndexOf("u-wait", StringComparison.Ordinal) < list.IndexOf("u-timeout", StringComparison.Ordinal)
+            && list.Contains("[caller stopped waiting: timeout]") && list.Contains("elapsed "), "listing: " + list);
+        string old = ToolCallLedger.Lookup("c1000-5", 0).Text;
+        Assert(old.StartsWith("Error: callId 'c1000-5' was lost on domain reload", StringComparison.Ordinal), "old id: " + old);
+        string unknown = ToolCallLedger.Lookup("c" + nowNanos * 2 + "-1", 0).Text;
+        Assert(unknown.StartsWith("Error: unknown callId", StringComparison.Ordinal) && unknown.Contains("Recent MCP tool calls"), "unknown id: " + unknown);
+        Assert(ToolCallLedger.Lookup(new string('z', 500), 0).Text.Length < 2000 + list.Length, "unknown id echoed unbounded");
+
+        // Entry cap: the oldest finished entries go; queued and running entries stay.
+        ToolCallLedger.ConfigureForTests(3, 1_000_000, null);
+        var keepRunning = ToolCallLedger.Register("cap-running", "Bake", "inproc", 0);
+        ToolCallLedger.TryStart(keepRunning);
+        for (int i = 0; i < 5; i++) ToolCallLedger.CompleteSuccess(ToolCallLedger.Register("cap-" + i, "Get", "inproc", 0), "r" + i, null, null, null);
+        string capped = ToolCallLedger.Lookup("", 0).Text;
+        Assert(capped.Contains("cap-running") && capped.Contains("cap-4") && capped.Contains("cap-3") && !capped.Contains("cap-0")
+            && capped.Contains("older call(s) were evicted"), "entry cap: " + capped);
+        Assert(ToolCallLedger.Lookup("cap-0", 0).Text.Contains("evicted (the ledger keeps the last 3 calls)"), "evicted id message");
+        var duplicate = ToolCallLedger.Register("cap-4", "Other", "bridge", 0);
+        Assert(ToolCallLedger.Lookup("cap-4", 0).Text.Contains("tool: Other") && duplicate != null, "duplicate id did not replace the older entry");
+
+        // Size cap: older payloads are dropped, the newest result stays whole even when alone over budget.
+        ToolCallLedger.ConfigureForTests(10, 100, null);
+        ToolCallLedger.CompleteSuccess(ToolCallLedger.Register("size-1", "Get", "inproc", 0), new string('a', 80), null, null, null);
+        ToolCallLedger.CompleteSuccess(ToolCallLedger.Register("size-2", "Get", "inproc", 0), new string('b', 80), null, null, null);
+        Assert(ToolCallLedger.Lookup("size-1", 0).Text.Contains("evicted to keep the ledger within its size cap")
+            && ToolCallLedger.Lookup("size-2", 0).Text.EndsWith(new string('b', 80), StringComparison.Ordinal), "size cap eviction");
+        ToolCallLedger.CompleteSuccess(ToolCallLedger.Register("size-3", "Get", "inproc", 0), new string('c', 500), null, new byte[] { 1, 2, 3 }, "image/test");
+        var whole = ToolCallLedger.Lookup("size-3", 0);
+        Assert(whole.Text.EndsWith(new string('c', 500), StringComparison.Ordinal) && whole.ImageBytes?.Length == 3
+            && ToolCallLedger.Lookup("size-2", 0).Text.Contains("evicted"), "newest over-budget result was not kept whole");
+
+        // Domain reload: metadata only; in-flight calls become lost_on_reload.
+        ToolCallLedger.ResetForTests();
+        ToolCallLedger.Register("r-queued", "Delete", "bridge", 0);
+        var reloadRunning = ToolCallLedger.Register("r-running", "Refresh", "inproc", 0);
+        ToolCallLedger.TryStart(reloadRunning);
+        ToolCallLedger.CompleteSuccess(ToolCallLedger.Register("r-done", "Get", "inproc", 0), "secret result", null, null, null);
+        ToolCallLedger.AbortBeforeStart(ToolCallLedger.Register("r-aborted", "Delete", "inproc", 0));
+        string exported = ToolCallLedger.ExportForReload();
+        Assert(!exported.Contains("secret result"), "payload exported across reload");
+        ToolCallLedger.ResetForTests();
+        ToolCallLedger.Register("r-new", "Get", "inproc", 0);
+        ToolCallLedger.ImportAfterReload(exported);
+        ToolCallLedger.ImportAfterReload("{not json");
+        ToolCallLedger.ImportAfterReload("[1, {\"id\":\"x\"}, {\"id\":\"y\",\"state\":\"Bogus\"}]");
+        ToolCallLedger.ImportAfterReload(null);
+        string lostQueued = ToolCallLedger.Lookup("r-queued", 0).Text;
+        string lostRunning = ToolCallLedger.Lookup("r-running", 0).Text;
+        string kept = ToolCallLedger.Lookup("r-done", 0).Text;
+        Assert(StateOf(lostQueued) == "lost_on_reload" && lostQueued.Contains("it did not run"), "queued after reload: " + lostQueued);
+        Assert(StateOf(lostRunning) == "lost_on_reload" && lostRunning.Contains("may have partially applied"), "running after reload: " + lostRunning);
+        Assert(StateOf(kept) == "succeeded" && kept.Contains("not kept across the domain reload") && !kept.Contains("secret result"), "finished after reload: " + kept);
+        Assert(StateOf(ToolCallLedger.Lookup("r-aborted", 0).Text) == "cancelled_before_start", "aborted after reload");
+        string reloadList = ToolCallLedger.Lookup("", 0).Text;
+        Assert(reloadList.IndexOf("r-new", StringComparison.Ordinal) < reloadList.IndexOf("r-done", StringComparison.Ordinal)
+            && !reloadList.Contains("\nx ") && !reloadList.Contains("\ny "), "reload import order or malformed entries: " + reloadList);
+
+        // Shared texts.
+        string timeout = ToolCallLedger.DescribeTimeout("Bake", "120000ms", "c1-2", "running");
+        Assert(timeout == "Tool 'Bake' did not complete within 120000ms.\ncallId: c1-2\nstate: running (Unity is still executing it; the result will be kept)\n" +
+            "Read the outcome with ExecuteUnityTool(name:'GetToolCallResult', arguments:{callId:'c1-2'}) before re-running 'Bake'. The call is not retried automatically.",
+            "timeout text drifted from the Bridge's: " + timeout);
+        string detach = ToolCallLedger.DescribeDetached("Bake", "c1-2", "running", 45, 50);
+        Assert(detach.StartsWith("callId: c1-2\ntool: Bake\nstate: running (", StringComparison.Ordinal) && detach.Contains("detachedAfterSeconds: 45\n")
+            && detach.Contains("waitSeconds:50}") && detach.Contains("cannot be interrupted"), "detached text: " + detach);
+        ToolCallLedger.ResetForTests();
+    }
+    static void LedgerEnvelope()
+    {
+        // #37: detachAfterSeconds is an envelope key (0..110); the Invoker ignores it.
+        var accepted = Invoke("ExecuteUnityTool", WithDetach(Envelope("GetPagingShortFixture"), JNode.Num(5)));
+        Assert(accepted.Error == null && accepted.ResultText == "short", "detachAfterSeconds was not accepted: " + accepted.Error);
+        Assert(ToolResultRequest.DetachAfterSeconds("ExecuteUnityTool", WithDetach(Envelope("X"), JNode.Num(45))) == 45
+            && ToolResultRequest.DetachAfterSeconds("GetPagingFixture", JNode.Obj(("detachAfterSeconds", JNode.Num(45)))) == 0, "DetachAfterSeconds reading");
+        foreach (var bad in new[] { JNode.Num(-1), JNode.Num(111), JNode.Num(1.5), JNode.Str("x"), JNode.NullNode })
+        {
+            var rejected = Invoke("ExecuteUnityTool", WithDetach(Envelope("GetPagingShortFixture"), bad));
+            Assert(rejected.ErrorCode == -32602 && rejected.Error.Contains("detachAfterSeconds must be an integer between 0 and 110"),
+                "invalid detachAfterSeconds " + bad.ToJson() + ": " + rejected.Error);
+        }
+        var typo = Invoke("ExecuteUnityTool", JNode.Obj(("name", JNode.Str("GetPagingShortFixture")), ("arguments", JNode.Obj()), ("detachAfter", JNode.Num(1))));
+        Assert(typo.ErrorCode == -32602 && typo.Error.Contains("did you mean 'detachAfterSeconds'") && typo.Error.Contains("detachAfterSeconds"),
+            "envelope typo: " + typo.Error);
+        var schema = Handlers.HandleToolsList(JNode.Obj())["tools"].AsArray.Single(x => x["name"].AsString == "ExecuteUnityTool");
+        var property = schema["inputSchema"]["properties"]["detachAfterSeconds"];
+        Assert(property["type"].AsString == "integer" && property["minimum"].AsInt == 0 && property["maximum"].AsInt == 110 && property["default"].AsInt == 0
+            && schema["description"].AsString.Contains("GetToolCallResult"), "ExecuteUnityTool schema lacks detachAfterSeconds");
+        Assert(Handlers.ImplDescribeTool("GetToolCallResult").Contains("callId") && Handlers.ImplDescribeTool("GetPagingFixture").Contains("detachAfterSeconds"),
+            "Describe lacks the call ledger");
+    }
+    static string ToolText(JNode response) => response["result"]["content"][0]["text"].AsString;
+    static void LedgerHttp()
+    {
+        ToolCallLedger.ResetForTests();
+        var server = new AgentMCPServer(); int port = Port(); server.Start(port, "test-token");
+        using var client = new HttpClient { BaseAddress = new Uri("http://localhost:" + port + "/") };
+        client.DefaultRequestHeaders.Add("Authorization", "Bearer test-token");
+        string Read(JNode response, bool ticks = false)
+        {
+            string text = ToolText(response);
+            return text.StartsWith("{\"resultId\"", StringComparison.Ordinal)
+                ? JoinPages(text, args => ToolText(Post(client, "ReadUnityToolResultPage", args, ticks)))
+                : text;
+        }
+        try
+        {
+            // A queued call that times out is aborted: it never runs, even on a later tick.
+            AgentMCPServer.CallTimeoutMs = 300;
+            int changes = FixtureTools.Changes;
+            var queued = Post(client, "ExecuteUnityTool", Envelope("SetPagingFixture", JNode.Obj(("value", JNode.Num(4)))), false);
+            var queuedData = queued["error"]["data"];
+            string queuedId = queuedData["callId"].AsString;
+            Assert(queued["error"]["code"].AsInt == -32001 && !string.IsNullOrEmpty(queuedId) && queuedData["callState"].AsString == "cancelled_before_start"
+                && queuedData["detail"].AsString.Contains("callId: " + queuedId) && queuedData["detail"].AsString.Contains("state: cancelled_before_start (")
+                && queuedData["suggestions"][0].AsString.Contains("GetToolCallResult"), "queued timeout: " + queued.ToJson());
+            for (int i = 0; i < 5; i++) UnityEditor.EditorApplication.Tick();
+            Assert(FixtureTools.Changes == changes, "a call that timed out while queued ran on a later tick");
+            Assert(StateOf(Read(Post(client, "GetToolCallResult", JNode.Obj(("callId", JNode.Str(queuedId))), false))) == "cancelled_before_start", "queued ledger state");
+
+            // A running call that times out keeps running; its result is kept.
+            AgentMCPServer.CallTimeoutMs = 400;
+            LedgerFixtureTools.Release = false;
+            var running = Post(client, "GetLedgerGatedFixture", JNode.Obj());
+            string runningId = running["error"]["data"]["callId"].AsString;
+            Assert(running["error"]["code"].AsInt == -32001 && running["error"]["data"]["callState"].AsString == "running", "running timeout: " + running.ToJson());
+            LedgerFixtureTools.Release = true;
+            Pump(() => !ToolCallLedger.IsPending(runningId), true);
+            string late = Read(Post(client, "GetToolCallResult", JNode.Obj(("callId", JNode.Str(runningId))), false));
+            Assert(StateOf(late) == "timed_out_then_succeeded" && late.EndsWith(LedgerFixtureTools.BigText, StringComparison.Ordinal)
+                && late.Contains("callerStoppedWaiting: timeout"), "late result after timeout: " + late.Substring(0, Math.Min(400, late.Length)));
+
+            // detachAfterSeconds replies early with the callId; the call goes on and is read off the main thread.
+            AgentMCPServer.CallTimeoutMs = 120_000;
+            LedgerFixtureTools.Release = false;
+            int runs = LedgerFixtureTools.Runs;
+            var clock = Stopwatch.StartNew();
+            var detachedResponse = Post(client, "ExecuteUnityTool", WithDetach(Envelope("GetLedgerGatedFixture"), JNode.Num(1)));
+            string detachedText = ToolText(detachedResponse);
+            string detachedId = Field(detachedText, "callId");
+            Assert(!detachedResponse["result"]["isError"].AsBool && StateOf(detachedText) == "running" && detachedText.Contains("detachedAfterSeconds: 1")
+                && clock.ElapsedMilliseconds >= 900 && clock.ElapsedMilliseconds < 4000 && LedgerFixtureTools.Runs == runs + 1, "detach reply: " + detachedText);
+            Assert(StateOf(ToolText(Post(client, "GetToolCallResult", JNode.Obj(("callId", JNode.Str(detachedId))), false))) == "running", "detached call stopped");
+            LedgerFixtureTools.Release = true;
+            Pump(() => !ToolCallLedger.IsPending(detachedId), true);
+            MainThreadWatchdog.Stalled = true;
+            var wrapped = Post(client, "ExecuteUnityTool", Envelope("GetToolCallResult", JNode.Obj(("callId", JNode.Str(detachedId))), limit: 10), false);
+            Assert(JNode.Parse(ToolText(wrapped))["page"]["returned"].AsInt == 10, "GetToolCallResult result was not paged");
+            string detachedResult = Read(wrapped);
+            Assert(StateOf(detachedResult) == "succeeded" && detachedResult.Contains("callerStoppedWaiting: detached")
+                && detachedResult.EndsWith(LedgerFixtureTools.BigText, StringComparison.Ordinal) && LedgerFixtureTools.Runs == runs + 1,
+                "detached result read during stall: " + detachedResult.Substring(0, Math.Min(400, detachedResult.Length)));
+            Assert(Read(Post(client, "GetToolCallResult", JNode.Obj(("callId", JNode.Str(detachedId)), ("waitSeconds", JNode.Num(90))), false)).Contains("waitSeconds=90 was capped at 50 s"),
+                "waitSeconds cap note missing");
+            var bogus = Post(client, "GetToolCallResult", JNode.Obj(("jobId", JNode.Str("x"))), false);
+            Assert(bogus["error"]["code"].AsInt == -32602 && bogus["error"]["message"].AsString.Contains("Accepted: callId, waitSeconds"), "unknown GetToolCallResult key: " + bogus.ToJson());
+            var missing = Post(client, "GetToolCallResult", JNode.Obj(("callId", JNode.Str("nope"))), false);
+            Assert(missing["result"]["isError"].AsBool && Read(missing).StartsWith("Error: unknown callId 'nope'", StringComparison.Ordinal), "unknown callId result");
+            MainThreadWatchdog.Stalled = false;
+
+            // The image of an earlier call is attached again; the listing finds it newest first.
+            Post(client, "GetPagingImageFixture", JNode.Obj());
+            string listing = Read(Post(client, "ExecuteUnityTool", Envelope("GetToolCallResult"), false));
+            string newest = listing.Split('\n')[1].Split(' ')[0];
+            Assert(listing.StartsWith("Recent MCP tool calls (newest first", StringComparison.Ordinal) && listing.Split('\n')[1].Contains("GetPagingImageFixture")
+                && listing.IndexOf(detachedId, StringComparison.Ordinal) < listing.IndexOf(runningId, StringComparison.Ordinal)
+                && listing.IndexOf(runningId, StringComparison.Ordinal) < listing.IndexOf(queuedId, StringComparison.Ordinal), "listing order: " + listing);
+            var image = Post(client, "GetToolCallResult", JNode.Obj(("callId", JNode.Str(newest))), false)["result"]["content"].AsArray;
+            Assert(image.Count == 2 && image[1]["type"].AsString == "image" && image[1]["data"].AsString == "AQID" && image[1]["mimeType"].AsString == "image/test",
+                "image was not attached again");
+
+            // Gates: disabled tool and risk limit, like the other listener-thread tools.
+            AgentSettings.DisabledTool = "GetToolCallResult";
+            Assert(Post(client, "GetToolCallResult", JNode.Obj(), false)["error"]["code"].AsInt == -32000, "disabled GetToolCallResult answered");
+            Assert(Post(client, "ExecuteUnityTool", Envelope("GetToolCallResult"), false)["error"]["code"].AsInt == -32000, "disabled wrapped GetToolCallResult answered");
+            AgentSettings.DisabledTool = null;
+            AgentSettings.MCPServerExposeRisk = (ToolRisk)(-1);
+            Assert(Post(client, "GetToolCallResult", JNode.Obj(), false)["error"]["code"].AsInt == -32000, "GetToolCallResult bypassed the risk gate");
+            AgentSettings.MCPServerExposeRisk = ToolRisk.Dangerous;
+            Assert(ToolText(Post(client, "GetToolCallResult", JNode.Obj(), false)).StartsWith("Recent MCP tool calls", StringComparison.Ordinal), "gate not restored");
+
+            // Main-thread fallback (in-editor agent): same text, image handed to the chat slot.
+            var fallback = Invoke("GetToolCallResult", JNode.Obj(("callId", JNode.Str(newest))));
+            string fallbackText = fallback.ResultText.StartsWith("{\"resultId\"", StringComparison.Ordinal)
+                ? JoinPages(fallback.ResultText, args => Invoke("ReadUnityToolResultPage", args).ResultText) : fallback.ResultText;
+            Assert(fallback.Error == null && StateOf(fallbackText) == "succeeded" && fallbackText.EndsWith(FixtureTools.LongText, StringComparison.Ordinal)
+                && fallback.ImageBytes?.Length == 3, "main-thread GetToolCallResult: " + fallback.Error);
+        }
+        finally
+        {
+            AgentSettings.DisabledTool = null; AgentSettings.MCPServerExposeRisk = ToolRisk.Dangerous;
+            MainThreadWatchdog.Stalled = false; AgentMCPServer.CallTimeoutMs = 120_000; LedgerFixtureTools.Release = true;
+            Pump(() => true, true); server.Stop();
+        }
+    }
+    static void LedgerBridge()
+    {
+        ToolCallLedger.ResetForTests();
+        using var listener = new TcpListener(IPAddress.Loopback, 0); listener.Start();
+        int port = ((IPEndPoint)listener.LocalEndpoint).Port;
+        var peerTask = Task.Run(() =>
+        {
+            var socket = listener.AcceptTcpClient();
+            var reader = new System.IO.StreamReader(socket.GetStream(), Encoding.UTF8);
+            var writer = new System.IO.StreamWriter(socket.GetStream(), new UTF8Encoding(false)) { AutoFlush = true, NewLine = "\n" };
+            Assert(JNode.Parse(reader.ReadLine())["type"].AsString == "hello", "Bridge hello missing");
+            writer.WriteLine("{\"type\":\"hello_ack\",\"ok\":true}");
+            return (socket, reader, writer);
+        });
+        var bridge = new AgentMCPBridgeClient(); bridge.Connect(port, "test-token");
+        var peer = peerTask.GetAwaiter().GetResult();
+        void Write(JNode frame) => peer.writer.WriteLine(frame.ToJson());
+        JNode Read(bool ticks)
+        {
+            var line = Task.Run(() => peer.reader.ReadLine()); Pump(() => line.IsCompleted, ticks);
+            return JNode.Parse(line.GetAwaiter().GetResult());
+        }
+        JNode Call(string id, string tool, JNode args) => JNode.Obj(("type", JNode.Str("call")), ("id", JNode.Str(id)), ("tool", JNode.Str(tool)), ("args", args));
+        JNode Detach(string id, string reason, bool abort) => JNode.Obj(("type", JNode.Str("detach")), ("id", JNode.Str(id)), ("reason", JNode.Str(reason)), ("abortIfQueued", JNode.Bool(abort)));
+        try
+        {
+            // A detach for a queued call is answered on the reader thread (no tick) and the pump skips it.
+            int changes = FixtureTools.Changes;
+            Write(Call("ledger-queued", "ExecuteUnityTool", Envelope("SetPagingFixture", JNode.Obj(("value", JNode.Num(9))))));
+            Pump(() => ToolCallLedger.IsPending("ledger-queued"), false);
+            Write(Detach("ledger-queued", "timeout", true));
+            var ack = Read(false);
+            Assert(ack["type"].AsString == "detach_ack" && ack["id"].AsString == "ledger-queued" && ack["state"].AsString == "cancelled_before_start", "queued detach ack: " + ack.ToJson());
+            Write(Detach("ledger-unknown", "timeout", true));
+            Assert(Read(false)["state"].AsString == "unknown", "unknown id was not acked as unknown");
+            Write(Call("ledger-after", "GetPagingShortFixture", JNode.Obj()));
+            var after = Read(true);
+            Assert(after["id"].AsString == "ledger-after" && after["text"].AsString == "short" && FixtureTools.Changes == changes, "aborted bridge call ran: " + after.ToJson());
+
+            // A detached running call keeps running; its result still goes out and is kept.
+            LedgerFixtureTools.Release = false;
+            Write(Call("ledger-running", "GetLedgerGatedFixture", JNode.Obj()));
+            Pump(() => StateOf(ToolCallLedger.Lookup("ledger-running", 0).Text) == "running", true);
+            Write(Detach("ledger-running", "detached", false));
+            Assert(Read(false)["state"].AsString == "running", "running detach ack");
+            LedgerFixtureTools.Release = true;
+            var late = Read(true);
+            Assert(late["id"].AsString == "ledger-running" && late["type"].AsString == "result", "detached bridge call did not finish");
+            MainThreadWatchdog.Stalled = true;
+            Write(Call("ledger-read", "ExecuteUnityTool", Envelope("GetToolCallResult", JNode.Obj(("callId", JNode.Str("ledger-running"))), limit: 200, maxChars: 32768)));
+            var read = Read(false);
+            string text = read["text"].AsString;
+            if (text.StartsWith("{\"resultId\"", StringComparison.Ordinal)) text = JNode.Parse(text)["text"].AsString;
+            Assert(read["id"].AsString == "ledger-read" && StateOf(text) == "succeeded" && text.Contains("transport: bridge")
+                && text.Contains("callerStoppedWaiting: detached"), "bridge GetToolCallResult during stall: " + text.Substring(0, Math.Min(400, text.Length)));
+            MainThreadWatchdog.Stalled = false;
+
+            // The image is attached to the bridge result frame again.
+            Write(Call("ledger-image", "GetPagingImageFixture", JNode.Obj()));
+            Assert(Read(true)["imageBase64"].AsString == "AQID", "bridge image call");
+            Write(Call("ledger-image-read", "GetToolCallResult", JNode.Obj(("callId", JNode.Str("ledger-image")))));
+            var imageRead = Read(false);
+            Assert(imageRead["imageBase64"].AsString == "AQID" && imageRead["imageMimeType"].AsString == "image/test", "bridge GetToolCallResult lost the image");
+        }
+        finally
+        {
+            LedgerFixtureTools.Release = true; MainThreadWatchdog.Stalled = false;
+            bridge.Disconnect("test-end"); peer.socket.Dispose();
+        }
     }
 }

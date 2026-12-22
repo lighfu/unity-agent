@@ -165,6 +165,7 @@ namespace AjisaiFlow.UnityAgent.Editor.MA
         {
             var comp = Undo.AddComponent<ModularAvatarMenuItem>(target);
             comp.PortableControl.Type = PortableControlType.SubMenu;
+            comp.MenuSource = SubmenuSource.Children;
             if (icon != null)
                 comp.PortableControl.Icon = icon;
             EditorUtility.SetDirty(comp);
