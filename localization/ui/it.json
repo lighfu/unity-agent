@@ -351,6 +351,8 @@
   "後で": "Più tardi",
   "更新": "Aggiorna",
   "更新を確認": "Controlla Aggiornamenti",
+  "更新を自動で確認する": "Controlla automaticamente gli aggiornamenti",
+  "オフにすると、起動時と定期的な更新確認の通信、更新のお知らせを止めます。「更新確認」ボタンはオフでも使えます。": "Se disattivato, si interrompono i controlli all'avvio e periodici e gli avvisi di aggiornamento. Il pulsante \"Controllo Aggiornamenti\" resta utilizzabile.",
   "更新確認": "Controllo Aggiornamenti",
   "考え中{0}": "Pensando{0}",
   "高さオフセット": "Offset altezza",

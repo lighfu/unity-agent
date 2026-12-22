@@ -350,6 +350,8 @@
   "後で": "Später",
   "更新": "Aktualisieren",
   "更新を確認": "Nach Updates suchen",
+  "更新を自動で確認する": "Automatisch nach Updates suchen",
+  "オフにすると、起動時と定期的な更新確認の通信、更新のお知らせを止めます。「更新確認」ボタンはオフでも使えます。": "Wenn deaktiviert, entfallen die Prüfungen beim Start und in regelmäßigen Abständen sowie Update-Hinweise. Die Schaltfläche „Update-Prüfung“ funktioniert weiterhin.",
   "更新確認": "Update-Prüfung",
   "考え中{0}": "Denkt nach{0}",
   "高さオフセット": "Höhenversatz",

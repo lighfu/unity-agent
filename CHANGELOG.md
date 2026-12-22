@@ -6,6 +6,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- 設定画面のバージョン表示の下で、自動の更新確認をオン・オフできるようになりました。初期設定はオンです。オフにしても「更新確認」ボタンは使えます。
+
 ### Changed
 
 - Codex CLI のモデルの選択肢を、ChatGPT サインインで選べる現行のモデルに入れ替えました。`gpt-6.3-astra`・`gpt-6.2-sol`・`gpt-6.1-terra`・`gpt-6-luna`・`gpt-6.2-astra`・`gpt-6-astra`・`gpt-6.1-sol` を選べます。既定は従来どおり「CLIデフォルト」で、Codex CLI が選ぶモデルを使います。

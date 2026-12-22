@@ -20,6 +20,9 @@ namespace AjisaiFlow.UnityAgent.Editor
 
         private void CheckAndShowUpdateBanner(bool forceCheck = false)
         {
+            // 定期実行のたびに読むので、設定の変更は次の回から効く。
+            if (!AgentSettings.AutoUpdateCheck) return;
+
             if (!forceCheck && UpdateChecker.Latest != null)
             {
                 ShowUpdateBannerIfNeeded();

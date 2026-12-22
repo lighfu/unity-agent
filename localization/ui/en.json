@@ -359,6 +359,8 @@
   "後で": "Later",
   "更新": "Update",
   "更新を確認": "Check for Updates",
+  "更新を自動で確認する": "Check for updates automatically",
+  "オフにすると、起動時と定期的な更新確認の通信、更新のお知らせを止めます。「更新確認」ボタンはオフでも使えます。": "When off, startup and periodic update checks and update notices stop. The \"Check for Updates\" button still works.",
   "更新確認": "Check for Updates",
   "考え中{0}": "Thinking{0}",
   "高さオフセット": "Height Offset",

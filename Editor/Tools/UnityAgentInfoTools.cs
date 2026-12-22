@@ -696,7 +696,9 @@ reads as a zero.",
             {
                 string latest = UpdateChecker.Latest?.version;
                 if (string.IsNullOrEmpty(latest))
-                    return "unknown (version check has not completed)";
+                    return AgentSettings.AutoUpdateCheck
+                        ? "unknown (version check has not completed)"
+                        : "unknown (automatic update check is disabled)";
                 return UpdateChecker.IsUpdateAvailable()
                     ? $"{latest} available"
                     : $"up to date (latest published: {latest})";
