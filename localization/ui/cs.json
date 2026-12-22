@@ -1,4 +1,6 @@
 ﻿{
+  "更新を自動で確認する": "Automaticky kontrolovat aktualizace",
+  "オフにすると、起動時と定期的な更新確認の通信、更新のお知らせを止めます。「更新確認」ボタンはオフでも使えます。": "Po vypnutí se zastaví kontroly při spuštění, pravidelné kontroly i oznámení o aktualizacích. Tlačítko „更新確認“ zůstane funkční.",
   "⚠ 個人情報を含むメッセージを入力しないでください。送信されたログは製品改善にのみ使用されます。": "⚠ Nezadávejte zprávy obsahující osobní údaje. Odeslané protokoly se používají pouze pro vylepšení produktu.",
   "✨ 考え中{0}": "✨ Přemýšlím{0}",
   "- キー": "- Klíč",

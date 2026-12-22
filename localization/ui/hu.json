@@ -1,4 +1,6 @@
 ﻿{
+  "更新を自動で確認する": "Frissítések automatikus keresése",
+  "オフにすると、起動時と定期的な更新確認の通信、更新のお知らせを止めます。「更新確認」ボタンはオフでも使えます。": "Kikapcsolva leállnak az indításkori és időszakos ellenőrzések, valamint a frissítési értesítések. A „更新確認” gomb továbbra is használható.",
   "⚠ 個人情報を含むメッセージを入力しないでください。送信されたログは製品改善にのみ使用されます。": "⚠ Ne adjon meg személyes adatokat tartalmazó üzeneteket. Az elküldött naplókat kizárólag a termék fejlesztésére használjuk.",
   "✨ 考え中{0}": "✨ Gondolkodás{0}",
   "- キー": "- Kulcs",

@@ -1,4 +1,6 @@
 ﻿{
+  "更新を自動で確認する": "Verifică automat actualizările",
+  "オフにすると、起動時と定期的な更新確認の通信、更新のお知らせを止めます。「更新確認」ボタンはオフでも使えます。": "Când este dezactivat, se opresc verificările la pornire și periodice, precum și notificările de actualizare. Butonul „更新確認” rămâne disponibil.",
   "⚠ 個人情報を含むメッセージを入力しないでください。送信されたログは製品改善にのみ使用されます。": "⚠ Nu introduceți mesaje care conțin informații personale. Jurnalele trimise sunt utilizate doar pentru îmbunătățirea produsului.",
   "✨ 考え中{0}": "✨ Se gândește{0}",
   "- キー": "- Tastă",

@@ -1,4 +1,6 @@
 ﻿{
+  "更新を自動で確認する": "Søg automatisk efter opdateringer",
+  "オフにすると、起動時と定期的な更新確認の通信、更新のお知らせを止めます。「更新確認」ボタンはオフでも使えます。": "Når dette er slået fra, stoppes kontrol ved opstart, periodisk kontrol og opdateringsmeddelelser. Knappen \"更新確認\" virker stadig.",
   "⚠ 個人情報を含むメッセージを入力しないでください。送信されたログは製品改善にのみ使用されます。": "⚠ Indtast ikke beskeder, der indeholder personlige oplysninger. Sendte logs bruges kun til produktforbedring.",
   "✨ 考え中{0}": "✨ Tænker{0}",
   "- キー": "- Tast",

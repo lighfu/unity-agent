@@ -1,4 +1,6 @@
 ﻿{
+  "更新を自動で確認する": "Automatisch controleren op updates",
+  "オフにすると、起動時と定期的な更新確認の通信、更新のお知らせを止めます。「更新確認」ボタンはオフでも使えます。": "Als dit uit staat, stoppen de controles bij het opstarten, de periodieke controles en de updatemeldingen. De knop \"更新確認\" blijft werken.",
   "⚠ 個人情報を含むメッセージを入力しないでください。送信されたログは製品改善にのみ使用されます。": "⚠ Voer geen berichten in die persoonlijke gegevens bevatten. Verzonden logs worden alleen gebruikt voor productverbetering.",
   "✨ 考え中{0}": "✨ Aan het nadenken{0}",
   "- キー": "- Toets",

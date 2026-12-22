@@ -1,4 +1,6 @@
 ﻿{
+  "更新を自動で確認する": "Automatycznie sprawdzaj aktualizacje",
+  "オフにすると、起動時と定期的な更新確認の通信、更新のお知らせを止めます。「更新確認」ボタンはオフでも使えます。": "Po wyłączeniu ustają sprawdzenia przy uruchamianiu i okresowe oraz powiadomienia o aktualizacjach. Przycisk „更新確認” nadal działa.",
   "⚠ 個人情報を含むメッセージを入力しないでください。送信されたログは製品改善にのみ使用されます。": "⚠ Nie wprowadzaj wiadomości zawierających dane osobowe. Przesłane dzienniki są wykorzystywane wyłącznie do ulepszania produktu.",
   "✨ 考え中{0}": "✨ Myślę{0}",
   "- キー": "- Klucz",

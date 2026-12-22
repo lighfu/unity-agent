@@ -344,6 +344,8 @@
   "後で": "Más tarde",
   "更新": "Actualizar",
   "更新を確認": "Buscar Actualizaciones",
+  "更新を自動で確認する": "Buscar actualizaciones automáticamente",
+  "オフにすると、起動時と定期的な更新確認の通信、更新のお知らせを止めます。「更新確認」ボタンはオフでも使えます。": "Si se desactiva, se detienen las comprobaciones al iniciar y periódicas, así como los avisos de actualización. El botón «Buscar Actualizaciones» sigue funcionando.",
   "更新確認": "Buscar Actualizaciones",
   "考え中{0}": "Pensando{0}",
   "高さオフセット": "Desplazamiento de altura",

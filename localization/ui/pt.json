@@ -345,6 +345,8 @@
   "後で": "Mais tarde",
   "更新": "Atualizar",
   "更新を確認": "Verificar Atualizações",
+  "更新を自動で確認する": "Verificar atualizações automaticamente",
+  "オフにすると、起動時と定期的な更新確認の通信、更新のお知らせを止めます。「更新確認」ボタンはオフでも使えます。": "Quando desativado, as verificações ao iniciar e periódicas e os avisos de atualização são interrompidos. O botão \"Verificar Atualizações\" continua funcionando.",
   "更新確認": "Verificar Atualizações",
   "考え中{0}": "Pensando{0}",
   "高さオフセット": "Offset de Altura",

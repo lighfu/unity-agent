@@ -1,4 +1,6 @@
 ﻿{
+  "更新を自動で確認する": "Tarkista päivitykset automaattisesti",
+  "オフにすると、起動時と定期的な更新確認の通信、更新のお知らせを止めます。「更新確認」ボタンはオフでも使えます。": "Kun tämä on pois päältä, käynnistyksen yhteydessä tehtävät ja säännölliset tarkistukset sekä päivitysilmoitukset lopetetaan. Painike ”更新確認” toimii edelleen.",
   "⚠ 個人情報を含むメッセージを入力しないでください。送信されたログは製品改善にのみ使用されます。": "⚠ Älä syötä viestejä, jotka sisältävät henkilökohtaisia tietoja. Lähetettyjä lokitietoja käytetään vain tuotteen parantamiseen.",
   "— まだサポーターはいません —": "— Ei vielä tukijoita —",
   "— 作者からの一言 —": "— Sana tekijältä —",
