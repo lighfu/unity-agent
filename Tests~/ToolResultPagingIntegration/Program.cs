@@ -23,7 +23,7 @@ internal static class Program
             Assert(ListenerThreadTools.Match("ReadUnityToolResultPage", JNode.Obj(("resultId", JNode.Str("unknown"))), out string seedError) == null
                 && seedError.Contains("initialized"), "reader allowed before gate seed");
             ListenerThreadTools.RefreshReaderGateOnMainThread();
-            Invocation(); Validation(); MutationBinding(); AsyncImagesErrors(); ErrorPageAuthenticity(); ReaderGate(); RiskLimitMessages(); ClientWaitClamp(); FastRoutes(); TargetAliases(); SearchAndSchemas(); HttpRoutes(); BridgeRoutes(); CallLedger();
+            Invocation(); Validation(); MutationBinding(); AsyncImagesErrors(); ErrorPageAuthenticity(); ReaderGate(); RiskLimitMessages(); ClientWaitClamp(); FastRoutes(); TargetAliases(); SearchAndSchemas(); HttpRoutes(); OAuthRoutes(); BridgeRoutes(); CallLedger();
             Console.WriteLine("Tool result paging integration tests passed: " + _checks + " checks.");
             return 0;
         }
@@ -621,6 +621,69 @@ internal static class Program
         finally { EditorStateTools.Throw = false; AgentSettings.DisabledTool = null; AgentSettings.MCPServerExposeRisk = AjisaiFlow.UnityAgent.SDK.ToolRisk.Dangerous;
             MainThreadWatchdog.Stalled = false; server.Stop(); }
     }
+    static void OAuthRoutes()
+    {
+        const string redirect = "http://127.0.0.1:45678/callback";
+        const string challenge = "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"; // RFC 7636 Appendix B
+        const string verifier = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
+        int port = Port();
+        var server = new AgentMCPServer();
+        server.Start(port, "test-token");
+        using var client = new HttpClient(new HttpClientHandler { AllowAutoRedirect = false }) { BaseAddress = new Uri("http://localhost:" + port + "/") };
+        Task<HttpResponseMessage> Authorize(string uri) => client.GetAsync("authorize?response_type=code&client_id=test&state=s1&code_challenge="
+            + challenge + "&code_challenge_method=S256&redirect_uri=" + Uri.EscapeDataString(uri));
+        (int Status, string Body) Token(params (string Key, string Value)[] form)
+        {
+            using var response = client.PostAsync("token", new FormUrlEncodedContent(
+                form.Select(f => new KeyValuePair<string, string>(f.Key, f.Value)))).GetAwaiter().GetResult();
+            return ((int)response.StatusCode, response.Content.ReadAsStringAsync().GetAwaiter().GetResult());
+        }
+        string Finish(Task<HttpResponseMessage> task)
+        {
+            Pump(() => task.IsCompleted, true);
+            using var response = task.GetAwaiter().GetResult();
+            Assert((int)response.StatusCode == 302, "authorize did not redirect");
+            return response.Headers.Location.OriginalString;
+        }
+        try
+        {
+            UnityEditor.EditorUtility.DialogCount = 0;
+            var bare = Token();
+            Assert(bare.Status == 400 && !bare.Body.Contains("test-token"), "token issued without a grant");
+            var guessed = Token(("grant_type", "authorization_code"), ("code", "guess"));
+            Assert(guessed.Status == 400 && !guessed.Body.Contains("test-token"), "token issued for an unknown code");
+            using (var remote = Authorize("https://example.com/cb").GetAwaiter().GetResult())
+                Assert((int)remote.StatusCode == 400, "non-loopback redirect accepted");
+            Assert(UnityEditor.EditorUtility.DialogCount == 0, "invalid request reached the dialog");
+
+            UnityEditor.EditorUtility.DialogAnswer = true;
+            string location = Finish(Authorize(redirect));
+            Assert(UnityEditor.EditorUtility.DialogCount == 1, "authorize did not ask the user");
+            Assert(location.StartsWith(redirect + "?code=") && location.EndsWith("&state=s1"), "wrong redirect");
+            string code = location.Substring((redirect + "?code=").Length).Split('&')[0];
+            var issued = Token(("grant_type", "authorization_code"), ("code", code), ("redirect_uri", redirect), ("code_verifier", verifier));
+            Assert(issued.Status == 200 && JNode.Parse(issued.Body)["access_token"].AsString == "test-token", "approved code was not redeemed");
+            Assert(Token(("grant_type", "authorization_code"), ("code", code), ("code_verifier", verifier)).Status == 400, "code redeemed twice");
+
+            // Stop releases a request that is still waiting for the user.
+            var waiting = Authorize(redirect);
+            Thread.Sleep(200);
+            Assert(!waiting.IsCompleted, "authorize answered without the user");
+            server.Stop();
+            Pump(() => waiting.IsCompleted, false);
+            Assert(waiting.IsFaulted || waiting.Result.Headers.Location?.OriginalString.Contains("code=") != true, "stopped server issued a code");
+
+            server = new AgentMCPServer();
+            server.Start(port, "test-token");
+            UnityEditor.EditorUtility.DialogAnswer = false;
+            Assert(Finish(Authorize(redirect)).Contains("error=access_denied"), "denied request was approved");
+            int dialogs = UnityEditor.EditorUtility.DialogCount;
+            Assert(Finish(Authorize(redirect)).Contains("error=temporarily_unavailable"), "denied client can ask again immediately");
+            Assert(UnityEditor.EditorUtility.DialogCount == dialogs, "cooldown showed another dialog");
+        }
+        finally { server.Stop(); }
+    }
+
     static void BridgeRoutes()
     {
         var startupPage = JNode.Parse(Invoke("GetPagingFixture").ResultText);

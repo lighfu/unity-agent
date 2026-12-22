@@ -18,7 +18,8 @@ Unity Agent - Web Browser Bridge is a Chrome extension that connects web-based A
 
 - **chrome.storage.local** — The extension stores the following settings locally on your device:
   - WebSocket port number
-  - Connection state (connected / disconnected)
+  - Connection state (connected / disconnected, and whether Unity is waiting for you to approve pairing)
+  - A pairing token that the Unity Editor issues after you approve the connection in Unity. The extension sends it only to `ws://127.0.0.1` so that Unity can tell it apart from web pages.
 
   These values never leave your device.
 

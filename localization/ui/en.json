@@ -327,7 +327,6 @@
   "回転: ({0:F1}, {1:F1}, {2:F1})": "Rotation: ({0:F1}, {1:F1}, {2:F1})",
   "開始:": "Start:",
   "外部ツール:": "External Tools:",
-  "外部ツールからHTTP経由でエージェントを操作するためのサーバー設定です。": "Server settings for operating the agent via HTTP from external tools.",
   "外部のチャットサービスに貼り付けて回答を取得し、下のテキストエリアに貼り付けて「送信」してください。": "Paste into an external chat service to get the answer, then paste it into the text area below and click 'Send'.",
   "外部反復回数": "External Iterations",
   "確認": "Confirm",
@@ -594,5 +593,19 @@
   "同意して有効化": "Agree and enable",
   "非公開テスト用の著作権確認に自動同意（再起動後も有効）": "Auto-accept copyright for private tests (persists after restart)",
   "VRChatアバターの非公開アップロードを許可": "Allow private VRChat avatar uploads",
-  "公開するツールのリスク上限": "Max risk of exposed tools"
+  "公開するツールのリスク上限": "Max risk of exposed tools",
+  "ブラウザーからチャットを見たり送ったりする Web ダッシュボードの設定です。起動のたびにアクセス トークンを作り直し、トークン付きの URL をブラウザーで開きます。": "Settings for the web dashboard, which lets you read and send chat messages from a browser. A new access token is created each time it starts, and the URL with the token opens in your browser.",
+  "LAN からの接続を受ける — 通信は暗号化されません": "Accept connections from the LAN — traffic is not encrypted",
+  "この PC からの接続だけを受ける (127.0.0.1)": "Accept connections from this PC only (127.0.0.1)",
+  "LAN の同じネットワークにいる人も、トークン付きの URL を知っていればダッシュボードを使えます。通信は暗号化されないので、信頼できるネットワークでだけ使ってください。ダッシュボードを次に起動したときから反映されます。": "Anyone on the same network who knows the URL with the access token can use the dashboard. Traffic is not encrypted, so use this only on a network you trust. Takes effect the next time the dashboard starts.",
+  "ペアリング: 済み (この PC の拡張機能だけが接続できます)": "Pairing: done (only the extension on this PC can connect)",
+  "ペアリング: まだ (拡張機能が初めて接続したときに確認を出します)": "Pairing: not yet (you will be asked when the extension first connects)",
+  "ペアリングを解除": "Remove pairing",
+  "追加で許可する拡張機能 ID (開発版)": "Additional extension IDs to allow (development builds)",
+  "MCP クライアントの接続の確認": "Confirm MCP client connection",
+  "外部のアプリが、UnityAgent の MCP サーバーへの接続を求めています。許可すると、そのアプリは Unity を操作するツールを使えるようになります。\n\n心当たりがなければ「拒否」を選んでください。": "An external app is asking to connect to the UnityAgent MCP server. If you allow it, the app can use the tools that operate Unity.\n\nIf you do not recognize this request, choose Deny.",
+  "許可": "Allow",
+  "拒否": "Deny",
+  "ブラウザー連携の接続の確認": "Confirm browser bridge connection",
+  "UnityAgent の Chrome 拡張機能が、Unity への接続を求めています。許可すると、拡張機能を入れたブラウザーの AI チャットに会話とツールの結果を送り、その応答でツールを使います。\n\n心当たりがなければ「拒否」を選んでください。": "The UnityAgent Chrome extension is asking to connect to Unity. If you allow it, conversations and tool results are sent to the AI chat in the browser where the extension is installed, and its replies are used to run tools.\n\nIf you do not recognize this request, choose Deny."
 }
