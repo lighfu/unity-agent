@@ -19,6 +19,7 @@
     <Compile Include="../../Editor/MCP/AgentMCPServer.Invoker.cs" Link="Invoker.cs" />
     <Compile Include="../../Editor/MCP/AgentMCPServer.Handlers.cs" Link="Handlers.cs" />
     <Compile Include="../../Editor/MCP/MCPHttpProtocol.cs" Link="MCPHttpProtocol.cs" />
+    <Compile Include="../../Editor/MCP/MCPLocalOAuth.cs" Link="MCPLocalOAuth.cs" />
     <Compile Include="../../Editor/MCP/ListenerThreadTools.cs" Link="ListenerThreadTools.cs" />
     <Compile Include="../../Editor/MCP/MCPRiskLimit.cs" Link="MCPRiskLimit.cs" />
     <Compile Include="../../Editor/MCP/ClientWait.cs" Link="ClientWait.cs" />

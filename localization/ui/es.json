@@ -311,7 +311,6 @@
   "回転: ({0:F1}, {1:F1}, {2:F1})": "Rotación: ({0:F1}, {1:F1}, {2:F1})",
   "開始:": "Inicio:",
   "外部ツール:": "Herramientas Externas:",
-  "外部ツールからHTTP経由でエージェントを操作するためのサーバー設定です。": "Configuración del servidor para operar el agente a través de HTTP desde herramientas externas.",
   "外部のチャットサービスに貼り付けて回答を取得し、下のテキストエリアに貼り付けて「送信」してください。": "Pegue en un servicio de chat externo para obtener la respuesta, luego péguela en el área de texto a continuación y haga clic en 'Enviar'.",
   "外部反復回数": "Iteraciones externas",
   "確認": "Confirmar",

@@ -6,6 +6,7 @@ using System.Net.Sockets;
 using System.Security.Cryptography;
 using System.Text;
 using System.Threading;
+using UnityEditor;
 using UnityEngine;
 
 namespace AjisaiFlow.UnityAgent.Editor.Providers.BrowserBridge
@@ -13,9 +14,19 @@ namespace AjisaiFlow.UnityAgent.Editor.Providers.BrowserBridge
     /// <summary>
     /// RFC 6455 WebSocket サーバー（TcpListener ベース）。
     /// 単一クライアント接続を管理し、JSON メッセージの送受信を行う。
+    ///
+    /// 同じ PC のブラウザーで開いたほかの Web ページが拡張機能になりすまさないように、次の 2 つで守る。
+    ///   - Origin が UnityAgent の拡張機能 (chrome-extension://{ID}) でない接続は、開始要求の段階で断る。
+    ///   - 初めての拡張機能は、Unity の画面で利用者が許可したときだけ受け、ペアリング用のトークンを渡す。
+    ///     次からはそのトークンを持ってきた接続だけを、確認なしで受ける。
     /// </summary>
     internal class BrowserBridgeServer
     {
+        /// <summary>開始要求を待つ上限。つないだまま何も送らない相手で待ち受けが詰まらないようにする。</summary>
+        private const int HandshakeTimeoutMs = 5000;
+        /// <summary>利用者がペアリングの確認に答えるのを待つ上限。</summary>
+        private const int PairingTimeoutMs = 120_000;
+
         private TcpListener _listener;
         private TcpListener _listener6; // IPv6
         private Thread _listenThread;
@@ -28,12 +39,35 @@ namespace AjisaiFlow.UnityAgent.Editor.Providers.BrowserBridge
         private readonly Queue<string> _sendQueue = new Queue<string>();
         private int _port;
 
+        // ペアリング。設定 (EditorPrefs) はメインスレッドでしか読み書きできないので、Start で写し取る。
+        private volatile string _pairingToken;
+        private List<string> _extraExtensionIds = new List<string>();
+        private readonly object _pairingLock = new object();
+        private PairingRequest _pendingPairing;
+        // この起動のあいだに利用者が答えた結果。古い拡張機能 (トークンを保存しない版) を毎回確認しないため。
+        private volatile bool _approvedThisRun;
+        private volatile bool _deniedThisRun;
+        private bool _pumpRegistered;
+
+        private sealed class PairingRequest
+        {
+            public readonly ManualResetEventSlim Done = new ManualResetEventSlim(false);
+            public volatile bool Approved;
+            public volatile bool Shown;
+            public volatile bool Cancelled;
+            public string Token;
+        }
+
         public bool IsRunning => _running;
 
         public void Start(int port)
         {
             if (_running) return;
             _port = port;
+            _pairingToken = BrowserBridgeServerManager.LoadPairingToken();
+            _extraExtensionIds = BrowserBridgeHandshake.ParseExtensionIdList(BrowserBridgeServerManager.ExtraExtensionIds);
+            _approvedThisRun = false;
+            _deniedThisRun = false;
             _running = true;
 
             // IPv4 listener (127.0.0.1)
@@ -87,7 +121,13 @@ namespace AjisaiFlow.UnityAgent.Editor.Providers.BrowserBridge
                 _listenThread6.Start();
             }
 
-            AgentLogger.Info(LogTag.WebServer, $"Started on port {port} (v4={_listener != null}, v6={_listener6 != null})");
+            if (!_pumpRegistered)
+            {
+                EditorApplication.update += PumpMainThread;
+                _pumpRegistered = true;
+            }
+
+            AgentLogger.Info(LogTag.WebServer, $"Started on port {port} (v4={_listener != null}, v6={_listener6 != null}, paired={!string.IsNullOrEmpty(_pairingToken)})");
         }
 
         public void Stop()
@@ -95,16 +135,33 @@ namespace AjisaiFlow.UnityAgent.Editor.Providers.BrowserBridge
             _running = false;
             try { _listener?.Stop(); } catch { }
             try { _listener6?.Stop(); } catch { }
-            try { _client?.Close(); } catch { }
+            lock (_lock)
+            {
+                try { _client?.Close(); } catch { }
+                _client = null;
+                _clientStream = null;
+                _sendQueue.Clear();
+            }
             _listener = null;
             _listener6 = null;
-            _client = null;
-            _clientStream = null;
             _listenThread = null;
             _listenThread6 = null;
             _clientThread = null;
+            lock (_pairingLock)
+            {
+                if (_pendingPairing != null)
+                {
+                    _pendingPairing.Cancelled = true;
+                    _pendingPairing.Done.Set();
+                    _pendingPairing = null;
+                }
+            }
+            if (_pumpRegistered)
+            {
+                EditorApplication.update -= PumpMainThread;
+                _pumpRegistered = false;
+            }
             BrowserBridgeState.SetConnected(false);
-            lock (_lock) _sendQueue.Clear();
             AgentLogger.Info(LogTag.WebServer, "Stopped");
         }
 
@@ -130,40 +187,54 @@ namespace AjisaiFlow.UnityAgent.Editor.Providers.BrowserBridge
                     break;
                 }
 
-                // Close any existing client
-                try { _client?.Close(); } catch { }
-                BrowserBridgeState.SetConnected(false);
-
-                _client = client;
-                _clientStream = client.GetStream();
-
-                _clientThread = new Thread(() => HandleClient(client))
+                // いまの接続は、新しい接続が開始要求と確認を通るまで切らない。
+                // (確かめる前に切ると、どの Web ページからでも拡張機能の接続を落とせてしまう)
+                var thread = new Thread(() => HandleClient(client))
                 {
                     IsBackground = true,
                     Name = "BrowserBridgeServer_Client"
                 };
-                _clientThread.Start();
+                thread.Start();
             }
         }
 
         private void HandleClient(TcpClient client)
         {
+            bool adopted = false;
             try
             {
                 var stream = client.GetStream();
 
-                // WebSocket handshake
+                // WebSocket handshake (Origin とペアリングの確認を含む)
                 if (!PerformHandshake(stream))
                 {
                     client.Close();
                     return;
                 }
 
+                lock (_lock)
+                {
+                    if (!_running)
+                    {
+                        client.Close();
+                        return;
+                    }
+                    // Close any existing client
+                    if (_client != null && _client != client)
+                    {
+                        try { _client.Close(); } catch { }
+                    }
+                    _client = client;
+                    _clientStream = stream;
+                    _clientThread = Thread.CurrentThread;
+                    adopted = true;
+                }
+
                 BrowserBridgeState.SetConnected(true);
                 AgentLogger.Info(LogTag.WebServer, "Client connected (WebSocket handshake complete)");
 
                 // Read/write loop
-                while (_running && client.Connected)
+                while (_running && client.Connected && IsCurrentClient(client))
                 {
                     // Send queued messages
                     FlushSendQueue(stream);
@@ -192,36 +263,79 @@ namespace AjisaiFlow.UnityAgent.Editor.Providers.BrowserBridge
             }
             finally
             {
-                BrowserBridgeState.SetConnected(false);
+                // 新しい接続に置き換わったあとは、そちらの接続状態を消さない。
+                if (adopted)
+                {
+                    bool wasCurrent;
+                    lock (_lock)
+                    {
+                        wasCurrent = _client == client;
+                        if (wasCurrent)
+                        {
+                            _client = null;
+                            _clientStream = null;
+                        }
+                    }
+                    if (wasCurrent) BrowserBridgeState.SetConnected(false);
+                }
                 try { client.Close(); } catch { }
             }
+        }
+
+        private bool IsCurrentClient(TcpClient client)
+        {
+            lock (_lock) return _client == client;
         }
 
         private bool PerformHandshake(NetworkStream stream)
         {
             // Read HTTP request
+            stream.ReadTimeout = HandshakeTimeoutMs;
             var buffer = new byte[4096];
-            int bytesRead = stream.Read(buffer, 0, buffer.Length);
+            int bytesRead;
+            try
+            {
+                bytesRead = stream.Read(buffer, 0, buffer.Length);
+            }
+            catch (IOException)
+            {
+                return false;
+            }
+            stream.ReadTimeout = Timeout.Infinite;
             if (bytesRead == 0) return false;
 
-            string request = Encoding.UTF8.GetString(buffer, 0, bytesRead);
-
-            // Extract Sec-WebSocket-Key
-            string key = null;
-            foreach (var line in request.Split('\n'))
+            var request = BrowserBridgeHandshake.Parse(Encoding.UTF8.GetString(buffer, 0, bytesRead));
+            if (request == null)
             {
-                string trimmed = line.Trim();
-                if (trimmed.StartsWith("Sec-WebSocket-Key:", StringComparison.OrdinalIgnoreCase))
-                {
-                    key = trimmed.Substring("Sec-WebSocket-Key:".Length).Trim();
-                    break;
-                }
+                WriteHttpError(stream, "400 Bad Request");
+                return false;
             }
 
-            if (key == null) return false;
+            if (!WebDashboardRequestPolicy.IsLoopbackHost(request.Host, _port))
+            {
+                AgentLogger.Warning(LogTag.WebServer, "Rejected a connection with a non-loopback Host header");
+                WriteHttpError(stream, "403 Forbidden");
+                return false;
+            }
+
+            if (!BrowserBridgeHandshake.IsAllowedOrigin(request.Origin, _extraExtensionIds))
+            {
+                AgentLogger.Warning(LogTag.WebServer,
+                    "Rejected a connection that did not come from the UnityAgent browser extension (Origin=" +
+                    MCP.AgentMCPServer.SanitizeForLog(request.Origin, 120) + ")");
+                WriteHttpError(stream, "403 Forbidden");
+                return false;
+            }
+
+            bool paired = BrowserBridgeHandshake.TokenEquals(request.Token, _pairingToken);
+            if (!paired && _deniedThisRun)
+            {
+                WriteHttpError(stream, "403 Forbidden");
+                return false;
+            }
 
             // Compute accept key
-            string acceptKey = ComputeAcceptKey(key);
+            string acceptKey = ComputeAcceptKey(request.WebSocketKey);
 
             // Send handshake response
             string response =
@@ -235,7 +349,107 @@ namespace AjisaiFlow.UnityAgent.Editor.Providers.BrowserBridge
             stream.Write(responseBytes, 0, responseBytes.Length);
             stream.Flush();
 
+            if (paired) return true;
+
+            // ペアリングしていない拡張機能。利用者に確かめてから受ける。
+            string token;
+            if (_approvedThisRun && !string.IsNullOrEmpty(_pairingToken))
+            {
+                token = _pairingToken;
+            }
+            else
+            {
+                try { SendText(stream, "{\"type\":\"pairing_required\"}"); } catch { return false; }
+                token = RequestPairingApproval();
+                if (token == null)
+                {
+                    try { SendFrame(stream, 0x8, new byte[] { 0x03, 0xF0 }); } catch { } // 1008 Policy Violation
+                    return false;
+                }
+            }
+
+            // 拡張機能はこのトークンを保存し、次からは ws://127.0.0.1:{port}/?token=... で接続する。
+            SendText(stream, "{\"type\":\"paired\",\"token\":\"" + token + "\"}");
             return true;
+        }
+
+        /// <summary>
+        /// メインスレッドに確認を出してもらい、答えを待つ。許可されたらペアリング用のトークン、断られたら null。
+        /// 確認は同時に 1 つだけ出す。
+        /// </summary>
+        private string RequestPairingApproval()
+        {
+            PairingRequest pairing;
+            lock (_pairingLock)
+            {
+                if (_pendingPairing != null) return null;
+                pairing = new PairingRequest();
+                _pendingPairing = pairing;
+            }
+
+            MCP.MCPMainThreadWakeup.TrySignalTick(out _);
+            bool answered = pairing.Done.Wait(PairingTimeoutMs);
+
+            lock (_pairingLock)
+            {
+                if (ReferenceEquals(_pendingPairing, pairing)) _pendingPairing = null;
+                if (!answered) pairing.Cancelled = true;
+            }
+            return answered && pairing.Approved && _running ? pairing.Token : null;
+        }
+
+        private void PumpMainThread()
+        {
+            PairingRequest pairing = null;
+            lock (_pairingLock)
+            {
+                if (_pendingPairing != null && !_pendingPairing.Shown && !_pendingPairing.Cancelled)
+                {
+                    pairing = _pendingPairing;
+                    pairing.Shown = true;
+                }
+            }
+            if (pairing == null) return;
+
+            bool approved = false;
+            try
+            {
+                approved = EditorUtility.DisplayDialog(
+                    L10n.M("ブラウザー連携の接続の確認"),
+                    L10n.M("UnityAgent の Chrome 拡張機能が、Unity への接続を求めています。許可すると、拡張機能を入れたブラウザーの AI チャットに会話とツールの結果を送り、その応答でツールを使います。\n\n心当たりがなければ「拒否」を選んでください。"),
+                    L10n.M("許可"),
+                    L10n.M("拒否"));
+            }
+            catch (Exception ex)
+            {
+                AgentLogger.Warning(LogTag.WebServer, $"Pairing dialog failed: {ex.Message}");
+            }
+
+            if (approved)
+            {
+                pairing.Token = BrowserBridgeServerManager.EnsurePairingToken();
+                _pairingToken = pairing.Token;
+                _approvedThisRun = true;
+            }
+            else
+            {
+                // 断ったら、この起動のあいだはペアリングしていない接続を受けない (確認を出し続けないため)。
+                _deniedThisRun = true;
+                AgentLogger.Info(LogTag.WebServer, "Pairing with the browser extension was denied");
+            }
+            pairing.Approved = approved;
+            pairing.Done.Set();
+        }
+
+        private static void WriteHttpError(NetworkStream stream, string status)
+        {
+            try
+            {
+                byte[] bytes = Encoding.ASCII.GetBytes("HTTP/1.1 " + status + "\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                stream.Write(bytes, 0, bytes.Length);
+                stream.Flush();
+            }
+            catch { }
         }
 
         private static string ComputeAcceptKey(string key)
@@ -427,9 +641,21 @@ namespace AjisaiFlow.UnityAgent.Editor.Providers.BrowserBridge
     /// <summary>
     /// BrowserBridgeServer のシングルトン管理。
     /// </summary>
+    [InitializeOnLoad]
     internal static class BrowserBridgeServerManager
     {
+        // 拡張機能は PC に 1 つなので、ペアリングはプロジェクトごとではなく PC ごとに覚える。
+        private const string PairingTokenKey = "UnityAgent_BrowserBridgePairingToken";
+        private const string ExtraExtensionIdsKey = "UnityAgent_BrowserBridgeExtraExtensionIds";
+
         private static BrowserBridgeServer _server;
+
+        static BrowserBridgeServerManager()
+        {
+            // スクリプトの再読み込みの前にソケットを閉じる。閉じないとポートが残り、次の起動で bind に失敗することがある。
+            AssemblyReloadEvents.beforeAssemblyReload += Stop;
+            EditorApplication.quitting += Stop;
+        }
 
         public static BrowserBridgeServer Server => _server;
         public static bool IsRunning => _server != null && _server.IsRunning;
@@ -446,6 +672,42 @@ namespace AjisaiFlow.UnityAgent.Editor.Providers.BrowserBridge
         {
             _server?.Stop();
             _server = null;
+        }
+
+        /// <summary>
+        /// 開発中の拡張機能 (「パッケージ化されていない拡張機能を読み込む」で入れたもの) の ID。
+        /// ウェブストア版とは ID が違うので、使うときだけ設定する。カンマ区切り。メインスレッド専用。
+        /// </summary>
+        public static string ExtraExtensionIds
+        {
+            get => EditorPrefs.GetString(ExtraExtensionIdsKey, "");
+            set => EditorPrefs.SetString(ExtraExtensionIdsKey, value ?? "");
+        }
+
+        public static bool IsPaired => !string.IsNullOrEmpty(LoadPairingToken());
+
+        internal static string LoadPairingToken() => EditorPrefs.GetString(PairingTokenKey, "");
+
+        internal static string EnsurePairingToken()
+        {
+            string token = LoadPairingToken();
+            if (!string.IsNullOrEmpty(token)) return token;
+            var bytes = new byte[32];
+            using (var rng = RandomNumberGenerator.Create())
+                rng.GetBytes(bytes);
+            token = Convert.ToBase64String(bytes).TrimEnd('=').Replace('+', '-').Replace('/', '_');
+            EditorPrefs.SetString(PairingTokenKey, token);
+            return token;
+        }
+
+        /// <summary>
+        /// ペアリングを解除する。次に拡張機能が接続したとき、もう一度確認を出す。
+        /// 待ち受け中なら止める (いまの接続も切る)。
+        /// </summary>
+        public static void ResetPairing()
+        {
+            EditorPrefs.DeleteKey(PairingTokenKey);
+            Stop();
         }
     }
 }

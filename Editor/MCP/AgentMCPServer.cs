@@ -56,6 +56,27 @@ namespace AjisaiFlow.UnityAgent.Editor.MCP
         readonly Queue<PendingCall> _pendingCalls = new Queue<PendingCall>();
         bool _pumpRegistered;
 
+        // ─── OAuth の許可 (/authorize で利用者に確かめてから /token でトークンを渡す) ───
+        /// <summary>/authorize が Unity の確認ダイアログの答えを待つ上限。</summary>
+        const int OAuthConsentTimeoutMs = 180_000;
+        /// <summary>「拒否」のあと、次の /authorize を受けるまでの間。同じページが確認を出し続けるのを止める。</summary>
+        const int OAuthDeniedCooldownSeconds = 30;
+
+        sealed class OAuthConsentRequest
+        {
+            public string ClientId;
+            public string RedirectUri;
+            public readonly ManualResetEventSlim Done = new ManualResetEventSlim(false);
+            public volatile bool Approved;
+            public volatile bool Shown;
+            public volatile bool Cancelled;
+        }
+
+        readonly MCPLocalOAuth _oauth = new MCPLocalOAuth();
+        readonly object _consentLock = new object();
+        OAuthConsentRequest _pendingConsent;
+        DateTime _consentDeniedUntilUtc = DateTime.MinValue;
+
         public bool IsRunning => _running;
         public int Port => _port;
         public string Endpoint => _running ? $"http://localhost:{_port}{EndpointPath}" : "";
@@ -154,6 +175,17 @@ namespace AjisaiFlow.UnityAgent.Editor.MCP
                 {
                     var call = _pendingCalls.Dequeue();
                     call.AbortBeforeStart("Server stopped before call could be dispatched.");
+                }
+            }
+
+            // 許可を待っている /authorize を放す。Stop 後は pump が回らず、確認を出せない。
+            lock (_consentLock)
+            {
+                if (_pendingConsent != null)
+                {
+                    _pendingConsent.Cancelled = true;
+                    _pendingConsent.Done.Set();
+                    _pendingConsent = null;
                 }
             }
 
@@ -278,10 +310,10 @@ namespace AjisaiFlow.UnityAgent.Editor.MCP
                 return;
             }
 
-            // ── OAuth 2.1 discovery (minimal fake flow) ──
+            // ── OAuth 2.1 discovery (minimal flow) ──
             // Claude Code の MCP SDK は OAuth discovery が完全に通らないと
-            // 「authenticated」扱いにならない。UnityAgent はローカル専用なので
-            // OAuth フローを偽装して静的トークンをそのまま access_token として返す。
+            // 「authenticated」扱いにならない。発行する access_token は設定画面と同じ静的トークンだが、
+            // /authorize で利用者が Unity の画面で許可したときだけ /token から渡す。
             string origin = $"http://localhost:{_port}";
 
             // RFC 9728: Protected Resource Metadata
@@ -316,7 +348,7 @@ namespace AjisaiFlow.UnityAgent.Editor.MCP
                     "\"registration_endpoint\":\"" + origin + "/register\"," +
                     "\"response_types_supported\":[\"code\"]," +
                     "\"response_modes_supported\":[\"query\"]," +
-                    "\"grant_types_supported\":[\"authorization_code\",\"refresh_token\"]," +
+                    "\"grant_types_supported\":[\"authorization_code\"]," +
                     "\"token_endpoint_auth_methods_supported\":[\"none\"]," +
                     "\"code_challenge_methods_supported\":[\"S256\",\"plain\"]," +
                     "\"scopes_supported\":[\"mcp\"]" +
@@ -333,7 +365,7 @@ namespace AjisaiFlow.UnityAgent.Editor.MCP
                 string clientMd = "{" +
                     "\"client_id\":\"unity-agent-local\"," +
                     "\"client_id_issued_at\":" + nowSec + "," +
-                    "\"grant_types\":[\"authorization_code\",\"refresh_token\"]," +
+                    "\"grant_types\":[\"authorization_code\"]," +
                     "\"response_types\":[\"code\"]," +
                     "\"redirect_uris\":[]," +
                     "\"token_endpoint_auth_method\":\"none\"" +
@@ -343,51 +375,18 @@ namespace AjisaiFlow.UnityAgent.Editor.MCP
                 return;
             }
 
-            // RFC 6749: Authorization endpoint — 即時リダイレクトで code を発行する。
-            // UnityAgent はローカル専用のため本物の user consent 画面は不要。
+            // RFC 6749: Authorization endpoint。
+            // Unity の画面で利用者が許可したときだけ認可コードを発行する。
             if (req.HttpMethod == "GET" && path == "/authorize")
             {
-                string query = req.Url.Query ?? "";
-                var qp = ParseQuery(query);
-                qp.TryGetValue("redirect_uri", out string redirectUri);
-                qp.TryGetValue("state", out string state);
-                if (string.IsNullOrEmpty(redirectUri))
-                {
-                    AgentLogger.Warning(LogTag.MCP, $"oauth authorize rejected: redirect_uri missing (remote={remote})");
-                    WriteJson(resp, 400, "{\"error\":\"invalid_request\",\"error_description\":\"redirect_uri required\"}");
-                    return;
-                }
-                string code = Guid.NewGuid().ToString("N");
-                string sep = redirectUri.Contains("?") ? "&" : "?";
-                string target = redirectUri + sep + "code=" + Uri.EscapeDataString(code);
-                if (!string.IsNullOrEmpty(state))
-                    target += "&state=" + Uri.EscapeDataString(state);
-                string redirectHost = "?";
-                try { redirectHost = new Uri(redirectUri).Host; } catch { }
-                AgentLogger.Debug(LogTag.MCP, $"oauth authorize → 302 redirect_host={redirectHost} state_present={!string.IsNullOrEmpty(state)} remote={remote}");
-                resp.StatusCode = 302;
-                resp.Headers["Location"] = target;
-                resp.ContentLength64 = 0;
-                try { resp.OutputStream.Close(); } catch { }
+                HandleAuthorize(req, resp, remote);
                 return;
             }
 
-            // RFC 6749: Token endpoint — 常に現在の静的トークンを access_token として返す。
-            // localhost 限定なので client_id/secret 検証や grant_type 分岐は行わない。
+            // RFC 6749: Token endpoint — /authorize で許可して発行した認可コード (と PKCE) を確かめてから返す。
             if (req.HttpMethod == "POST" && path == "/token")
             {
-                string tok = AgentSettings.MCPServerToken ?? "";
-                if (string.IsNullOrEmpty(tok)) tok = AgentSettings.EnsureMCPServerToken();
-                // セキュリティ: access_token の値自体はログに出さない (長さのみ)。
-                AgentLogger.Debug(LogTag.MCP, $"oauth token issued (len={tok.Length}, expires={OAuthTokenExpiresInSeconds}) remote={remote}");
-                string tokenMd = "{" +
-                    "\"access_token\":\"" + tok + "\"," +
-                    "\"token_type\":\"Bearer\"," +
-                    "\"expires_in\":" + OAuthTokenExpiresInSeconds + "," +
-                    "\"scope\":\"mcp\"" +
-                    "}";
-                // grant_type 等のフォームボディは検証しないが、読み捨てないと応答が RST になり得る。
-                WriteJson(req, resp, 200, tokenMd);
+                HandleToken(req, resp, remote);
                 return;
             }
 
@@ -818,6 +817,8 @@ namespace AjisaiFlow.UnityAgent.Editor.MCP
             // Bridge 側の pump と同じ処理なので MainThreadWatchdog 側に集約してある。
             MainThreadWatchdog.NoteMainThreadTick();
 
+            ShowPendingOAuthConsent();
+
             // 1 フレームで最大 N 件処理 (Editor UI を塞がないため)
             const int MaxPerFrame = 4;
             int processed = 0;
@@ -893,6 +894,179 @@ namespace AjisaiFlow.UnityAgent.Editor.MCP
         }
 
         // ─── Helpers ───
+
+        void HandleAuthorize(HttpListenerRequest req, HttpListenerResponse resp, string remote)
+        {
+            var qp = ParseQuery(req.Url.Query ?? "");
+            qp.TryGetValue("redirect_uri", out string redirectUri);
+            qp.TryGetValue("state", out string state);
+            qp.TryGetValue("client_id", out string clientId);
+            qp.TryGetValue("response_type", out string responseType);
+            qp.TryGetValue("code_challenge", out string codeChallenge);
+            qp.TryGetValue("code_challenge_method", out string codeChallengeMethod);
+
+            if (!MCPLocalOAuth.IsAllowedRedirectUri(redirectUri))
+            {
+                // redirect_uri が使えないときは、そこへ戻さずにエラーを表示する (RFC 6749 4.1.2.1)。
+                AgentLogger.Warning(LogTag.MCP, $"oauth authorize rejected: redirect_uri not allowed (remote={remote})");
+                WriteJson(resp, 400, "{\"error\":\"invalid_request\",\"error_description\":\"redirect_uri must be a loopback http URL or an application scheme\"}");
+                return;
+            }
+
+            if (!string.IsNullOrEmpty(responseType) && responseType != "code")
+            {
+                RedirectWithError(resp, redirectUri, state, "unsupported_response_type");
+                return;
+            }
+            if (!MCPLocalOAuth.IsSupportedChallengeMethod(codeChallengeMethod))
+            {
+                RedirectWithError(resp, redirectUri, state, "invalid_request");
+                return;
+            }
+
+            OAuthConsentRequest consent;
+            lock (_consentLock)
+            {
+                if (_pendingConsent != null || DateTime.UtcNow < _consentDeniedUntilUtc)
+                {
+                    AgentLogger.Warning(LogTag.MCP, $"oauth authorize rejected: another request is pending or was just denied (remote={remote})");
+                    RedirectWithError(resp, redirectUri, state, "temporarily_unavailable");
+                    return;
+                }
+                consent = new OAuthConsentRequest
+                {
+                    ClientId = SanitizeForLog(clientId, 80),
+                    RedirectUri = SanitizeForLog(redirectUri, 200),
+                };
+                _pendingConsent = consent;
+            }
+
+            MCPMainThreadWakeup.TrySignalTick(out _);
+            bool answered = consent.Done.Wait(OAuthConsentTimeoutMs);
+
+            lock (_consentLock)
+            {
+                if (ReferenceEquals(_pendingConsent, consent)) _pendingConsent = null;
+                consent.Cancelled = !answered;
+                if (!consent.Approved)
+                    _consentDeniedUntilUtc = DateTime.UtcNow.AddSeconds(OAuthDeniedCooldownSeconds);
+            }
+
+            if (!consent.Approved)
+            {
+                AgentLogger.Warning(LogTag.MCP, answered
+                    ? $"oauth authorize denied by user (remote={remote})"
+                    : $"oauth authorize timed out waiting for the user (remote={remote})");
+                RedirectWithError(resp, redirectUri, state, "access_denied");
+                return;
+            }
+
+            string code = _oauth.IssueCode(redirectUri, codeChallenge, codeChallengeMethod);
+            string sep = redirectUri.Contains("?") ? "&" : "?";
+            string target = redirectUri + sep + "code=" + Uri.EscapeDataString(code);
+            if (!string.IsNullOrEmpty(state))
+                target += "&state=" + Uri.EscapeDataString(state);
+            AgentLogger.Info(LogTag.MCP, $"oauth authorize approved by user (pkce={!string.IsNullOrEmpty(codeChallenge)}, remote={remote})");
+            resp.StatusCode = 302;
+            resp.Headers["Location"] = target;
+            resp.ContentLength64 = 0;
+            try { resp.OutputStream.Close(); } catch { }
+        }
+
+        void HandleToken(HttpListenerRequest req, HttpListenerResponse resp, string remote)
+        {
+            string body;
+            try
+            {
+                body = ReadBody(req);
+            }
+            catch (Exception ex)
+            {
+                WriteJson(resp, 413, "{\"error\":\"" + JsonEscapeInline(ex.Message) + "\"}");
+                return;
+            }
+
+            // application/x-www-form-urlencoded では空白が + になる。
+            var form = ParseQuery((body ?? "").Replace('+', ' '));
+            form.TryGetValue("grant_type", out string grantType);
+            form.TryGetValue("code", out string code);
+            form.TryGetValue("redirect_uri", out string redirectUri);
+            form.TryGetValue("code_verifier", out string codeVerifier);
+
+            if (grantType != "authorization_code")
+            {
+                // refresh_token は発行していない。クライアントには /authorize からやり直してもらう。
+                AgentLogger.Debug(LogTag.MCP, $"oauth token rejected: unsupported grant_type (remote={remote})");
+                WriteJson(resp, 400, "{\"error\":\"unsupported_grant_type\"}");
+                return;
+            }
+
+            if (!_oauth.TryRedeem(code, redirectUri, codeVerifier, out string error))
+            {
+                AgentLogger.Warning(LogTag.MCP, $"oauth token rejected: {error} (remote={remote})");
+                WriteJson(resp, 400, "{\"error\":\"" + error + "\"}");
+                return;
+            }
+
+            string tok = _token ?? "";
+            // セキュリティ: access_token の値自体はログに出さない (長さのみ)。
+            AgentLogger.Debug(LogTag.MCP, $"oauth token issued (len={tok.Length}, expires={OAuthTokenExpiresInSeconds}) remote={remote}");
+            string tokenMd = "{" +
+                "\"access_token\":\"" + tok + "\"," +
+                "\"token_type\":\"Bearer\"," +
+                "\"expires_in\":" + OAuthTokenExpiresInSeconds + "," +
+                "\"scope\":\"mcp\"" +
+                "}";
+            resp.Headers["Cache-Control"] = "no-store";
+            WriteJson(resp, 200, tokenMd);
+        }
+
+        static void RedirectWithError(HttpListenerResponse resp, string redirectUri, string state, string error)
+        {
+            string sep = redirectUri.Contains("?") ? "&" : "?";
+            string target = redirectUri + sep + "error=" + Uri.EscapeDataString(error);
+            if (!string.IsNullOrEmpty(state))
+                target += "&state=" + Uri.EscapeDataString(state);
+            resp.StatusCode = 302;
+            resp.Headers["Location"] = target;
+            resp.ContentLength64 = 0;
+            try { resp.OutputStream.Close(); } catch { }
+        }
+
+        /// <summary>
+        /// /authorize が待っている確認を、メインスレッドで 1 件だけ出す。<see cref="PumpMainThread"/> から呼ぶ。
+        /// </summary>
+        void ShowPendingOAuthConsent()
+        {
+            OAuthConsentRequest consent = null;
+            lock (_consentLock)
+            {
+                if (_pendingConsent != null && !_pendingConsent.Shown && !_pendingConsent.Cancelled)
+                {
+                    consent = _pendingConsent;
+                    consent.Shown = true;
+                }
+            }
+            if (consent == null) return;
+
+            bool approved = false;
+            try
+            {
+                string client = string.IsNullOrEmpty(consent.ClientId) ? "-" : consent.ClientId;
+                approved = EditorUtility.DisplayDialog(
+                    L10n.M("MCP クライアントの接続の確認"),
+                    L10n.M("外部のアプリが、UnityAgent の MCP サーバーへの接続を求めています。許可すると、そのアプリは Unity を操作するツールを使えるようになります。\n\n心当たりがなければ「拒否」を選んでください。") +
+                    "\n\nclient_id: " + client + "\nredirect_uri: " + consent.RedirectUri,
+                    L10n.M("許可"),
+                    L10n.M("拒否"));
+            }
+            catch (Exception ex)
+            {
+                AgentLogger.Warning(LogTag.MCP, $"oauth consent dialog failed: {ex.Message}");
+            }
+            consent.Approved = approved;
+            consent.Done.Set();
+        }
 
         bool CheckAuth(HttpListenerRequest req)
         {

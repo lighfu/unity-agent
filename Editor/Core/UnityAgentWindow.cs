@@ -391,8 +391,32 @@ namespace AjisaiFlow.UnityAgent.Editor
                 else
                 {
                     int port = AgentSettings.WebServerPort;
+                    bool allowLan = AgentSettings.WebServerAllowLan;
                     _webServer = new AgentWebServer();
-                    _webServer.Start(port, AgentSettings.WebServerUsername, AgentSettings.WebServerPassword);
+                    try
+                    {
+                        _webServer.Start(port, allowLan, AgentSettings.WebServerUsername, AgentSettings.WebServerPassword);
+                    }
+                    catch (Exception ex)
+                    {
+                        AgentLogger.Error(LogTag.WebServer, $"Web ダッシュボードを開始できませんでした (ポート {port}): {ex.Message}");
+                        _webServer = null;
+                    }
+
+                    if (_webServer != null && _webServer.IsRunning)
+                    {
+                        // トークン入りの URL はログに出さない。ブラウザーで直接開く。
+                        AgentLogger.Info(LogTag.WebServer, allowLan
+                            ? $"Web ダッシュボードを開始しました: {_webServer.DisplayUrl} (LAN からの接続も受けます)"
+                            : $"Web ダッシュボードを開始しました: {_webServer.DisplayUrl}");
+                        if (allowLan)
+                        {
+                            // ほかの端末で開くときは、この URL の 127.0.0.1 を PC の IP アドレスに置き換える。
+                            EditorGUIUtility.systemCopyBuffer = _webServer.DashboardUrl;
+                            AgentLogger.Info(LogTag.WebServer, "アクセス トークン付きの URL をクリップボードにコピーしました。");
+                        }
+                        Application.OpenURL(_webServer.DashboardUrl);
+                    }
                 }
                 _toolbarPanel.SetWebActive(_webServer != null && _webServer.IsRunning);
             };
@@ -521,6 +545,9 @@ namespace AjisaiFlow.UnityAgent.Editor
         {
             _webServer?.Stop();
             _webServer = null;
+            // ブラウザー連携の待ち受けは、このウィンドウのプロバイダーが使うものなので一緒に止める。
+            // ドメインの再読み込みのあとは、プロバイダーを作り直すときに必要なら再び始まる。
+            Providers.BrowserBridge.BrowserBridgeServerManager.Stop();
             if (_chatHistory.Count > 0)
                 ChatHistoryManager.Save(_chatHistory);
 
@@ -1086,6 +1113,9 @@ namespace AjisaiFlow.UnityAgent.Editor
         private void InitializeAgent()
         {
             var cfg = _configs[_providerType];
+            // ほかのプロバイダーに切り替えたら、ブラウザー連携の待ち受けを止める。
+            if (_providerType != LLMProviderType.Gemini_Web)
+                Providers.BrowserBridge.BrowserBridgeServerManager.Stop();
             var provider = ProviderRegistry.CreateProvider(_providerType, cfg);
             _agent = new UnityAgentCore(provider);
             _agent.MaxContextTokens = ResolveCurrentMaxContextTokens();
