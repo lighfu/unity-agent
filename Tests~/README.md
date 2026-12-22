@@ -6,6 +6,7 @@ and C# 9 syntax, matching the language level supported by Unity 2022.3.
 
 ```sh
 dotnet run --project Tests~/Core/Core.Tests.csproj --configuration Release
+dotnet run --project Tests~/LocalServerSecurity/LocalServerSecurity.Tests.csproj --configuration Release
 dotnet run --project Tests~/MCPClient/MCPClient.Tests.csproj --configuration Release
 dotnet run --project Tests~/MCPBridge/MCPBridge.Tests.csproj --configuration Release
 dotnet run --project Tests~/ToolResultPaging/ToolResultPaging.Tests.csproj --configuration Release

@@ -66,7 +66,7 @@ class MockWebSocket {
   }
 }
 
-function loadBackground() {
+function loadBackground(initialStorage = {}) {
   MockWebSocket.instances = [];
   const runtime = { onConnect: eventTarget(), onInstalled: eventTarget() };
   const alarms = {
@@ -80,11 +80,11 @@ function loadBackground() {
       this.cleared.push(name);
     },
   };
-  const storageState = { port: 6090, connected: false };
+  const storageState = { port: 6090, connected: false, ...initialStorage };
   const storage = {
     local: {
       get(keys, callback) {
-        callback({ port: storageState.port });
+        callback({ port: storageState.port, bridgeToken: storageState.bridgeToken });
       },
       set(values) {
         Object.assign(storageState, values);
@@ -429,4 +429,47 @@ test("content script skips stale new-chat polling after request replacement", as
     queriesAfterReplacement,
     "the canceled request must not continue polling the old chat"
   );
+});
+
+test("background stores the pairing token from Unity and uses it on the next connection", () => {
+  const { runtime, storageState } = loadBackground();
+  const port = createPort();
+  runtime.onConnect.emit(port);
+
+  const firstSocket = MockWebSocket.instances[0];
+  assert.equal(firstSocket.url, "ws://127.0.0.1:6090/", "an unpaired extension connects without a token");
+  firstSocket.emitOpen();
+
+  firstSocket.onmessage({ data: JSON.stringify({ type: "pairing_required" }) });
+  assert.equal(storageState.pairing, true);
+  const token = "abcdefghijklmnopqrstuvwxyz_-0123456789ABCDEF";
+  firstSocket.onmessage({ data: JSON.stringify({ type: "paired", token }) });
+  assert.equal(storageState.bridgeToken, token);
+  assert.equal(storageState.pairing, false);
+  assert.ok(
+    !port.messages.some((message) => message.type === "paired" || message.type === "pairing_required"),
+    "pairing messages must not reach the web page"
+  );
+
+  firstSocket.emitClose();
+  firstSocket.readyState = 3;
+  runtime.onConnect.emit(createPort());
+  const secondSocket = MockWebSocket.instances.at(-1);
+  assert.equal(secondSocket.url, `ws://127.0.0.1:6090/?token=${token}`);
+});
+
+test("background ignores a malformed pairing token", () => {
+  const { runtime, storageState } = loadBackground();
+  runtime.onConnect.emit(createPort());
+  const socket = MockWebSocket.instances[0];
+  socket.emitOpen();
+  socket.onmessage({ data: JSON.stringify({ type: "paired", token: "bad token<script>" }) });
+  assert.equal(storageState.bridgeToken, undefined);
+});
+
+test("background reuses a stored pairing token", () => {
+  const token = "storedtokenstoredtokenstoredtoken";
+  const { runtime } = loadBackground({ bridgeToken: token });
+  runtime.onConnect.emit(createPort());
+  assert.equal(MockWebSocket.instances[0].url, `ws://127.0.0.1:6090/?token=${token}`);
 });

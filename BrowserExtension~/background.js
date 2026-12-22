@@ -6,6 +6,9 @@ let port = 6090;
 let connectAttempts = 0;
 let contentPort = null; // chrome.runtime port to content script
 let reconnectTimer = null;
+// Unity とのペアリング用トークン。初めて接続したときに Unity で許可すると送られてくる。
+// 次からは接続 URL に付けて、確認なしで接続する。
+let bridgeToken = "";
 
 function isValidPort(value) {
   const candidate = Number(value);
@@ -45,7 +48,8 @@ function connectWS() {
   }
 
   connectAttempts++;
-  const url = `ws://127.0.0.1:${port}`;
+  const baseUrl = `ws://127.0.0.1:${port}/`;
+  const url = bridgeToken ? `${baseUrl}?token=${encodeURIComponent(bridgeToken)}` : baseUrl;
 
   try {
     ws = new WebSocket(url);
@@ -56,7 +60,7 @@ function connectWS() {
   }
 
   if (connectAttempts <= 3 || connectAttempts % 10 === 0) {
-    console.log(`[UnityAgent BG] Connecting to ${url} (attempt ${connectAttempts})...`);
+    console.log(`[UnityAgent BG] Connecting to ${baseUrl} (attempt ${connectAttempts})...`);
   }
 
   const socket = ws;
@@ -80,6 +84,18 @@ function connectWS() {
     if (ws !== socket) return;
     try {
       const msg = JSON.parse(event.data);
+      // ペアリングのやり取りは拡張機能の中で扱い、ページには渡さない。
+      if (msg && msg.type === "pairing_required") {
+        chrome.storage.local.set({ pairing: true });
+        return;
+      }
+      if (msg && msg.type === "paired") {
+        if (typeof msg.token === "string" && /^[A-Za-z0-9_-]{16,128}$/.test(msg.token)) {
+          bridgeToken = msg.token;
+          chrome.storage.local.set({ bridgeToken: msg.token, pairing: false });
+        }
+        return;
+      }
       // Forward to content script
       if (contentPort) {
         contentPort.postMessage(msg);
@@ -94,7 +110,7 @@ function connectWS() {
     if (connectAttempts === 0) {
       console.log("[UnityAgent BG] Disconnected from Unity Editor");
     }
-    chrome.storage.local.set({ connected: false });
+    chrome.storage.local.set({ connected: false, pairing: false });
     ws = null;
     stopAlarmKeepalive();
     if (contentPort) {
@@ -182,7 +198,8 @@ chrome.runtime.onInstalled.addListener(() => {
   console.log("[UnityAgent BG] Extension installed, default port: 6090");
 });
 
-chrome.storage.local.get(["port"], (data) => {
+chrome.storage.local.get(["port", "bridgeToken"], (data) => {
+  if (typeof data.bridgeToken === "string") bridgeToken = data.bridgeToken;
   if (isValidPort(data.port)) {
     const storedPort = Number(data.port);
     if (storedPort !== port) {
@@ -194,6 +211,9 @@ chrome.storage.local.get(["port"], (data) => {
 });
 
 chrome.storage.onChanged.addListener((changes) => {
+  if (changes.bridgeToken) {
+    bridgeToken = typeof changes.bridgeToken.newValue === "string" ? changes.bridgeToken.newValue : "";
+  }
   if (changes.port) {
     if (!isValidPort(changes.port.newValue)) {
       console.warn("[UnityAgent BG] Ignoring invalid port:", changes.port.newValue);

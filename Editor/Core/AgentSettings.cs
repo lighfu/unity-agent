@@ -28,6 +28,7 @@ namespace AjisaiFlow.UnityAgent.Editor
         private const int DefaultWebServerPort = 6080;
         private const string WebServerUsernameKey = "UnityAgent_WebServerUsername";
         private const string WebServerPasswordKey = "UnityAgent_WebServerPassword";
+        private const string WebServerAllowLanKey = "UnityAgent_WebServerAllowLan";
         private const string MCPServerEnabledKey = "UnityAgent_MCPServerEnabled";
         private const string MCPServerPortKey = "UnityAgent_MCPServerPort";
         private const int DefaultMCPServerPort = 17932;
@@ -395,6 +396,16 @@ namespace AjisaiFlow.UnityAgent.Editor
         {
             get => SettingsStore.GetString(WebServerPasswordKey, "");
             set => SettingsStore.SetString(WebServerPasswordKey, value);
+        }
+
+        /// <summary>
+        /// Web ダッシュボードを LAN からの接続にも開くか。既定はオフ (127.0.0.1 だけで待ち受ける)。
+        /// 通信は暗号化されないので、信頼できるネットワークでだけオンにする。
+        /// </summary>
+        public static bool WebServerAllowLan
+        {
+            get => SettingsStore.GetBool(WebServerAllowLanKey, false);
+            set => SettingsStore.SetBool(WebServerAllowLanKey, value);
         }
 
         // ─── MCP Server (外部エージェントに Unity ツールを公開) ───
