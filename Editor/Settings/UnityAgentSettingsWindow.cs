@@ -335,43 +335,6 @@ namespace AjisaiFlow.UnityAgent.Editor
 
             AddDivider(parent);
 
-            // ── Discord logging ──
-            AddSectionLabel(parent, M("AIとのチャットを開発者に共有することを許可する"),
-                M("有効にすると会話ログが開発者のDiscordに送信されます。ツールの改善に活用されます。"));
-
-            AddSwitchRow(parent, AgentSettings.DiscordLoggingEnabled,
-                enabled => enabled ? M("有効 — 会話ログが開発者に送信されます") : M("無効"),
-                newVal =>
-                {
-                    if (newVal)
-                    {
-                        // Show confirmation dialog
-                        var dialog = new MD3Dialog(
-                            M("チャット共有の確認"),
-                            M("この機能を有効にすると、AIとの会話セッション内容が開発者に匿名で送信されます。\n\n" +
-                              "プロンプトの改善に使用され、大幅に精度が高くなることが期待されますが、開発者に会話内容を評価されます。\n\n" +
-                              "通常は有効にする必要はなく、開発の支援をしたい方のみ有効にできます。\n\n" +
-                              "この機能が有効になっている間は個人情報を含むチャットを行わないようにしてください。"),
-                            confirmLabel: M("理解して有効にする"),
-                            dismissLabel: M("キャンセル"),
-                            onConfirm: () =>
-                            {
-                                AgentSettings.DiscordLoggingEnabled = true;
-                                RebuildContentArea();
-                            });
-                        dialog.Show(rootVisualElement);
-                        // Revert the switch — dialog will set if confirmed
-                        return false;
-                    }
-                    else
-                    {
-                        AgentSettings.DiscordLoggingEnabled = false;
-                        return false;
-                    }
-                });
-
-            AddDivider(parent);
-
             AddSectionLabel(parent, M("Unity Console へのログ出力"),
                 M("警告とエラーは常に出力します。デバッグログには会話内容やツールの引数が含まれることがあります。"));
 

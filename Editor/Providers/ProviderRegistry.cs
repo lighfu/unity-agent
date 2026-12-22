@@ -390,7 +390,8 @@ namespace AjisaiFlow.UnityAgent.Editor.Providers
                 case LLMProviderType.Claude_API:
                 case LLMProviderType.Claude_CLI:      return "claude-sonnet-5";
                 case LLMProviderType.Gemini_CLI:      return "gemini-2.5-flash";
-                case LLMProviderType.Codex_CLI:       return "gpt-5.3-codex";
+                // learn.chatgpt.com/docs/models が日常の作業に勧めるモデル。gpt-5.5 の後継でもある。
+                case LLMProviderType.Codex_CLI:       return "gpt-6.2-sol";
                 // agy は系列名だけ渡して --effort で強さを選ぶ使い方もできるので、
                 // 強さが中間の行を代表にする (どの行も実モデルは同じで上限も同じ)。
                 case LLMProviderType.Antigravity_CLI: return "gemini-3.8-flash-medium";

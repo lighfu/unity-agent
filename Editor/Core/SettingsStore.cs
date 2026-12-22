@@ -135,6 +135,42 @@ namespace AjisaiFlow.UnityAgent.Editor
                 _data = new Dictionary<string, object>();
                 MigrateFromEditorPrefs();
             }
+
+            RemoveRetiredKeys();
+        }
+
+        /// <summary>
+        /// 廃止した機能の設定キー。読み込むたびに設定ファイルと EditorPrefs から消す。
+        /// </summary>
+        private static readonly string[] RetiredKeys =
+        {
+            // 会話ログを開発者の Discord に送る機能（廃止）
+            "UnityAgent_DiscordLoggingEnabled",
+        };
+
+        private static void RemoveRetiredKeys()
+        {
+            bool removed = false;
+            foreach (string key in RetiredKeys)
+            {
+                if (_data.Remove(key))
+                    removed = true;
+
+                // EditorPrefs はメインスレッドからしか触れない。別スレッドで最初に読み込んだときは、
+                // ファイル側の削除だけ済ませ、EditorPrefs は次にメインスレッドで読み込むときに消す。
+                try
+                {
+                    if (EditorPrefs.HasKey(key))
+                        EditorPrefs.DeleteKey(key);
+                }
+                catch (UnityException) { }
+            }
+
+            if (removed)
+            {
+                _dirty = true;
+                Flush();
+            }
         }
 
         private static bool _saveScheduled;
@@ -211,7 +247,6 @@ namespace AjisaiFlow.UnityAgent.Editor
         {
             "UnityAgent_UseThinking",
             "UnityAgent_ConfirmDestructive",
-            "UnityAgent_DiscordLoggingEnabled",
         };
 
         // Theme color keys: UnityAgent_ThemeColor_{name}

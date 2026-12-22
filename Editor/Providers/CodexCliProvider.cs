@@ -36,13 +36,17 @@ namespace AjisaiFlow.UnityAgent.Editor.Providers
         ///
         /// ultra は入れない。Codex 側では Ultra を選んだときだけマルチエージェント用の別の設定と
         /// 組で扱われるので、この値だけ渡しても意図どおりには動かない。
-        /// max も入れない。一部のモデルの説明にしか出てこず、Responses API 限定という記述もある。
+        /// max も入れない。設定リファレンスには値として載っているが、使える段階はモデル・クライアント・
+        /// 契約で変わり (Plus の Astra は Light と Medium だけ、Luna は Max まで)、モデルごとの一覧は
+        /// 公開されていない (learn.chatgpt.com/docs/models、2026-12-20 時点)。
+        /// low〜xhigh は GPT-6 系の API ページがどれも受け付ける値として挙げている。
         /// </summary>
         private static readonly string[] EffortNames = { "low", "medium", "high", "xhigh" };
 
         /// <summary>
         /// 推論フェーズを持たない設計で、model_reasoning_effort を受け付けないモデル。
-        /// 一覧 (ModelCapabilities) には出していないので、カスタムモデル欄に書かれた場合の備え。
+        /// gpt-5.3-codex-spark は 2026-09-14 に提供が終わったが、古い設定やカスタムモデル欄に
+        /// 残っていた場合に強さの指定で別のエラーを重ねないよう、判定は残している。
         /// </summary>
         private static readonly string[] NoEffortModels = { "gpt-5.3-codex-spark" };
 
