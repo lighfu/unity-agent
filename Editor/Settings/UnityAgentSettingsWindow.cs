@@ -2749,6 +2749,13 @@ namespace AjisaiFlow.UnityAgent.Editor
             verRow.Add(checkBtn);
             scroll.Add(verRow);
 
+            AddSwitchRow(scroll, AgentSettings.AutoUpdateCheck,
+                _ => M("更新を自動で確認する"),
+                newVal => { AgentSettings.AutoUpdateCheck = newVal; return newVal; });
+            scroll.Add(new MD3Text(
+                M("オフにすると、起動時と定期的な更新確認の通信、更新のお知らせを止めます。「更新確認」ボタンはオフでも使えます。"),
+                MD3TextStyle.BodySmall, color: _theme.OnSurfaceVariant));
+
             scroll.Add(new MD3Text(M("LLMを活用したUnity Editor操作ツール"),
                 MD3TextStyle.BodySmall, color: _theme.OnSurfaceVariant));
             scroll.Add(new MD3Text("紫陽花広場", MD3TextStyle.LabelLarge,

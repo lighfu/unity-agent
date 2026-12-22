@@ -1,4 +1,6 @@
 ﻿{
+  "更新を自動で確認する": "Sök efter uppdateringar automatiskt",
+  "オフにすると、起動時と定期的な更新確認の通信、更新のお知らせを止めます。「更新確認」ボタンはオフでも使えます。": "När detta är av stoppas kontroller vid start, regelbundna kontroller och uppdateringsaviseringar. Knappen \"更新確認\" fungerar fortfarande.",
   "⚠ 会話ログ送信が有効です — 個人情報を入力しないでください": "⚠ Sändning av konversationsloggar är aktiverat — Ange inte personlig information",
   "⚠ 個人情報を含むメッセージを入力しないでください。送信されたログは製品改善にのみ使用されます。": "⚠ Ange inte meddelanden som innehåller personlig information. Skickade loggar används endast för produktförbättring.",
   "✨ 考え中{0}": "✨ Tänker{0}",
