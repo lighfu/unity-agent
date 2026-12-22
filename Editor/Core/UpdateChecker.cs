@@ -87,7 +87,7 @@ namespace AjisaiFlow.UnityAgent.Editor
 
             // Skip if checked within 24 hours
             var lastCheck = SettingsStore.GetString(PrefLastCheck, "");
-            if (DateTime.TryParse(lastCheck, out var lastTime) &&
+            if (DateTime.TryParse(lastCheck, CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind, out var lastTime) &&
                 (DateTime.UtcNow - lastTime).TotalHours < 24)
                 return;
 

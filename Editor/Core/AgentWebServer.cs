@@ -26,8 +26,25 @@ namespace AjisaiFlow.UnityAgent.Editor
         public string imageMimeType;
     }
 
+    /// <summary>
+    /// ブラウザーから会話を見たりメッセージを送ったりするための Web ダッシュボード。
+    ///
+    /// 同じ PC のブラウザーで開いたほかの Web ページから操作されないように、次の 4 つで守る。
+    ///   - 起動ごとに無作為のアクセス トークンを作り、/api/* はトークンなしでは応答しない。
+    ///     トークンは URL のフラグメント (#token=) で渡すので、サーバーのログや Referer に載らない。
+    ///   - CORS のヘッダーは返さない。Origin が付いた要求は、同じオリジン (http://{Host}) のものだけ受ける。
+    ///   - 既定では 127.0.0.1 だけで待ち受け、Host ヘッダーも 127.0.0.1 / localhost に限る (DNS リバインディング対策)。
+    ///     LAN に出すのは、設定で明示的にオンにしたときだけ。
+    ///   - POST は Content-Type が application/json のものだけ受ける (フォームからの送信を断る)。
+    /// </summary>
     public class AgentWebServer
     {
+        /// <summary>ダッシュボードの JavaScript がトークンを載せるヘッダー。</summary>
+        internal const string TokenHeader = "X-UnityAgent-Token";
+
+        // 画像を base64 で送るので大きめにする。
+        private const int MaxRequestBodyBytes = 16 * 1024 * 1024;
+
         private HttpListener _listener;
         private Thread _listenerThread;
         private volatile bool _running;
@@ -36,41 +53,78 @@ namespace AjisaiFlow.UnityAgent.Editor
         private string _cachedChatJson = "{\"messages\":[]}";
         private string _cachedHtml;
         private int _port;
+        private bool _allowLan;
         private string _username;
         private string _password;
         private string _basicAuthToken;
+        private string _accessToken;
+        private string _urlHost = "127.0.0.1";
         private readonly Queue<WebMessage> _pendingMessages = new Queue<WebMessage>();
         private volatile bool _cachedIsProcessing;
 
         public bool IsRunning => _running;
 
-        public void Start(int port, string username = "", string password = "")
+        /// <summary>LAN からの接続を受けているか。</summary>
+        public bool AllowsLan => _running && _allowLan;
+
+        /// <summary>
+        /// この PC のブラウザーで開く URL。トークンをフラグメントに入れてある。
+        /// トークンを含むので、ログには出さない。
+        /// </summary>
+        public string DashboardUrl => _running ? $"http://{_urlHost}:{_port}/#token={_accessToken}" : "";
+
+        /// <summary>トークンを除いた URL。ログや画面の表示に使う。</summary>
+        public string DisplayUrl => _running ? $"http://{_urlHost}:{_port}/" : "";
+
+        public void Start(int port, bool allowLan = false, string username = "", string password = "")
         {
             if (_running) return;
 
             _port = port;
+            _allowLan = allowLan;
             _username = username ?? "";
             _password = password ?? "";
             _basicAuthToken = !string.IsNullOrEmpty(_username) && !string.IsNullOrEmpty(_password)
                 ? Convert.ToBase64String(Encoding.UTF8.GetBytes(_username + ":" + _password))
                 : null;
+            _accessToken = GenerateAccessToken();
             _cachedHtml = GenerateHtml(port);
 
-            _listener = new HttpListener();
-            _listener.Prefixes.Add($"http://localhost:{port}/");
-            _listener.Prefixes.Add($"http://+:{port}/");
-
+            // "localhost" は名前解決の結果しだいで全インターフェースに bind されることがある (Mono の HttpListener)。
+            // IP アドレスで書けば必ずループバックだけになる。
+            _urlHost = "127.0.0.1";
             try
             {
+                _listener = new HttpListener();
+                _listener.Prefixes.Add(allowLan ? $"http://+:{port}/" : $"http://127.0.0.1:{port}/");
                 _listener.Start();
             }
-            catch (HttpListenerException)
+            catch (HttpListenerException) when (!allowLan)
             {
-                // Fallback: localhost only (no admin rights for +)
-                _listener.Close();
+                // http.sys を使う実行環境では、IP アドレスの登録に管理者権限が要ることがある。localhost で登録し直す。
+                // その場合でも、Host ヘッダーの確認とアクセス トークンで守られる。
+                try { _listener?.Close(); } catch { }
                 _listener = new HttpListener();
                 _listener.Prefixes.Add($"http://localhost:{port}/");
-                _listener.Start();
+                _urlHost = "localhost";
+                try
+                {
+                    _listener.Start();
+                }
+                catch
+                {
+                    try { _listener.Close(); } catch { }
+                    _listener = null;
+                    _accessToken = null;
+                    throw;
+                }
+            }
+            catch
+            {
+                try { _listener?.Close(); } catch { }
+                _listener = null;
+                _accessToken = null;
+                throw;
             }
 
             _running = true;
@@ -96,6 +150,8 @@ namespace AjisaiFlow.UnityAgent.Editor
             }
             _listener = null;
             _listenerThread = null;
+            // 次に起動するときは別のトークンにする。古い URL のタブからは使えなくなる。
+            _accessToken = null;
         }
 
         public WebMessage DequeueMessage()
@@ -155,87 +211,150 @@ namespace AjisaiFlow.UnityAgent.Editor
 
         private void HandleRequest(HttpListenerContext ctx)
         {
-            var path = ctx.Request.Url.AbsolutePath;
-            var method = ctx.Request.HttpMethod;
+            var req = ctx.Request;
+            var path = req.Url.AbsolutePath;
+            var method = req.HttpMethod;
 
-            // Basic Authentication
+            // どの応答にも付ける。ほかのサイトの iframe に入れさせない、MIME を推測させない。
+            ctx.Response.AddHeader("X-Content-Type-Options", "nosniff");
+            ctx.Response.AddHeader("X-Frame-Options", "DENY");
+            ctx.Response.AddHeader("Referrer-Policy", "no-referrer");
+            ctx.Response.AddHeader("Cache-Control", "no-store");
+
+            // DNS リバインディング対策: ループバックだけで待ち受けているときは、Host もループバックの名前に限る。
+            if (!_allowLan && !WebDashboardRequestPolicy.IsLoopbackHost(req.Headers["Host"], _port))
+            {
+                WriteText(ctx, 421, "text/plain; charset=utf-8", "Misdirected Request");
+                return;
+            }
+
+            // CORS は返さない。ほかのオリジンからの要求 (Origin が自分と違うもの、ブラウザーが cross-site と付けたもの) は断る。
+            if (!WebDashboardRequestPolicy.IsSameOrigin(req.Headers["Origin"], req.Headers["Host"]) ||
+                (path.StartsWith("/api/", StringComparison.Ordinal) &&
+                 WebDashboardRequestPolicy.IsCrossSiteFetch(req.Headers["Sec-Fetch-Site"])))
+            {
+                WriteText(ctx, 403, "text/plain; charset=utf-8", "Forbidden");
+                return;
+            }
+
+            // Basic Authentication (ユーザー名とパスワードを設定したときだけ。トークンに加えて求める)
             if (_basicAuthToken != null)
             {
-                var authHeader = ctx.Request.Headers["Authorization"];
+                var authHeader = req.Headers["Authorization"];
                 bool authenticated = false;
-                if (!string.IsNullOrEmpty(authHeader) && authHeader.StartsWith("Basic "))
+                if (!string.IsNullOrEmpty(authHeader) && authHeader.StartsWith("Basic ", StringComparison.Ordinal))
                 {
                     var token = authHeader.Substring(6).Trim();
-                    authenticated = token == _basicAuthToken;
+                    authenticated = WebDashboardRequestPolicy.ConstantTimeEquals(token, _basicAuthToken);
                 }
                 if (!authenticated)
                 {
-                    ctx.Response.StatusCode = 401;
                     ctx.Response.AddHeader("WWW-Authenticate", "Basic realm=\"Unity Agent\"");
-                    var body = Encoding.UTF8.GetBytes("Unauthorized");
-                    ctx.Response.ContentLength64 = body.Length;
-                    ctx.Response.OutputStream.Write(body, 0, body.Length);
-                    ctx.Response.OutputStream.Close();
+                    WriteText(ctx, 401, "text/plain; charset=utf-8", "Unauthorized");
                     return;
                 }
             }
 
-            // CORS headers for local development
-            ctx.Response.AddHeader("Access-Control-Allow-Origin", "*");
-            ctx.Response.AddHeader("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
-            ctx.Response.AddHeader("Access-Control-Allow-Headers", "Content-Type, Authorization");
-
-            // CORS preflight
-            if (method == "OPTIONS")
+            // HTML 自体には会話もトークンも入っていないので、トークンなしで返す。
+            if (path == "/" || path == "/index.html")
             {
-                ctx.Response.StatusCode = 204;
-                ctx.Response.ContentLength64 = 0;
-                ctx.Response.OutputStream.Close();
+                if (method != "GET")
+                {
+                    WriteText(ctx, 405, "text/plain; charset=utf-8", "Method Not Allowed");
+                    return;
+                }
+                WriteText(ctx, 200, "text/html; charset=utf-8", _cachedHtml);
                 return;
             }
 
-            // POST /api/send
-            if (path == "/api/send" && method == "POST")
+            if (!path.StartsWith("/api/", StringComparison.Ordinal))
             {
-                HandleSendMessage(ctx);
+                WriteText(ctx, 404, "text/plain; charset=utf-8", "Not Found");
                 return;
             }
 
-            string responseBody;
-            string contentType;
+            // /api/* は起動ごとのトークンが必須。
+            if (!WebDashboardRequestPolicy.ConstantTimeEquals(req.Headers[TokenHeader], _accessToken))
+            {
+                WriteText(ctx, 401, "application/json; charset=utf-8", "{\"ok\":false,\"error\":\"unauthorized\"}");
+                return;
+            }
 
             switch (path)
             {
-                case "/api/status":
-                    lock (_lock) { responseBody = _cachedStatusJson; }
-                    contentType = "application/json; charset=utf-8";
-                    break;
+                case "/api/send":
+                    if (method != "POST")
+                    {
+                        WriteText(ctx, 405, "application/json; charset=utf-8", "{\"ok\":false,\"error\":\"method_not_allowed\"}");
+                        return;
+                    }
+                    if (!WebDashboardRequestPolicy.IsJsonContentType(req.ContentType))
+                    {
+                        WriteText(ctx, 415, "application/json; charset=utf-8", "{\"ok\":false,\"error\":\"unsupported_media_type\"}");
+                        return;
+                    }
+                    HandleSendMessage(ctx);
+                    return;
 
+                case "/api/status":
                 case "/api/chat":
-                    lock (_lock) { responseBody = _cachedChatJson; }
-                    contentType = "application/json; charset=utf-8";
-                    break;
+                    if (method != "GET")
+                    {
+                        WriteText(ctx, 405, "application/json; charset=utf-8", "{\"ok\":false,\"error\":\"method_not_allowed\"}");
+                        return;
+                    }
+                    string responseBody;
+                    lock (_lock) { responseBody = path == "/api/status" ? _cachedStatusJson : _cachedChatJson; }
+                    WriteText(ctx, 200, "application/json; charset=utf-8", responseBody);
+                    return;
 
                 default:
-                    responseBody = _cachedHtml;
-                    contentType = "text/html; charset=utf-8";
-                    break;
+                    WriteText(ctx, 404, "application/json; charset=utf-8", "{\"ok\":false,\"error\":\"not_found\"}");
+                    return;
             }
+        }
 
+        private static void WriteText(HttpListenerContext ctx, int status, string contentType, string text)
+        {
+            ctx.Response.StatusCode = status;
             ctx.Response.ContentType = contentType;
-
-            var bytes = Encoding.UTF8.GetBytes(responseBody);
+            var bytes = Encoding.UTF8.GetBytes(text ?? "");
             ctx.Response.ContentLength64 = bytes.Length;
             ctx.Response.OutputStream.Write(bytes, 0, bytes.Length);
             ctx.Response.OutputStream.Close();
         }
 
+        private static string GenerateAccessToken()
+        {
+            var bytes = new byte[32];
+            using (var rng = System.Security.Cryptography.RandomNumberGenerator.Create())
+                rng.GetBytes(bytes);
+            return Convert.ToBase64String(bytes).TrimEnd('=').Replace('+', '-').Replace('/', '_');
+        }
+
         private void HandleSendMessage(HttpListenerContext ctx)
         {
-            string body;
-            using (var reader = new System.IO.StreamReader(ctx.Request.InputStream, ctx.Request.ContentEncoding))
+            if (ctx.Request.ContentLength64 > MaxRequestBodyBytes)
             {
-                body = reader.ReadToEnd();
+                WriteText(ctx, 413, "application/json; charset=utf-8", "{\"ok\":false,\"error\":\"payload_too_large\"}");
+                return;
+            }
+
+            string body;
+            using (var ms = new System.IO.MemoryStream())
+            {
+                var buf = new byte[8192];
+                int read;
+                while ((read = ctx.Request.InputStream.Read(buf, 0, buf.Length)) > 0)
+                {
+                    if (ms.Length + read > MaxRequestBodyBytes)
+                    {
+                        WriteText(ctx, 413, "application/json; charset=utf-8", "{\"ok\":false,\"error\":\"payload_too_large\"}");
+                        return;
+                    }
+                    ms.Write(buf, 0, read);
+                }
+                body = Encoding.UTF8.GetString(ms.ToArray());
             }
 
             // Extract fields from JSON
@@ -497,6 +616,16 @@ body {
   display: none;
 }
 .current-tool.visible { display: block; }
+.notice {
+  display: none;
+  padding: 6px 16px;
+  font-size: 12px;
+  background: #3e3a1a;
+  color: #e0d090;
+  border-bottom: 1px solid #605020;
+}
+.notice.error { background: #4a2a2a; color: #f0b0b0; border-bottom-color: #703030; }
+.notice.visible { display: block; }
 
 /* Chat Area */
 .chat-area {
@@ -746,6 +875,7 @@ body {
   </div>
 </div>
 
+<div class=""notice error"" id=""authError"">このページのアクセス トークンが無効です。Unity の UnityAgent ウィンドウからダッシュボードを開き直してください。</div>
 <div class=""current-tool"" id=""currentTool""></div>
 
 <div class=""chat-area"" id=""chatArea""></div>
@@ -772,6 +902,30 @@ body {
 
 <script>
 const BASE = location.origin;
+// 起動ごとのアクセス トークン。Unity から開いた URL の #token= で受け取り、
+// タブを閉じるまで sessionStorage に置く。アドレスバーからは消す。
+const TOKEN = (() => {
+  const m = location.hash.match(/(?:^#|&)token=([A-Za-z0-9_-]+)/);
+  if (m) {
+    sessionStorage.setItem('unityAgentToken', m[1]);
+    history.replaceState(null, '', location.pathname);
+    return m[1];
+  }
+  return sessionStorage.getItem('unityAgentToken') || '';
+})();
+function apiFetch(path, options) {
+  options = options || {};
+  options.headers = Object.assign({}, options.headers || {}, { 'X-UnityAgent-Token': TOKEN });
+  options.cache = 'no-store';
+  return fetch(BASE + path, options).then(res => {
+    if (res.status === 401) showAuthError();
+    return res;
+  });
+}
+function showAuthError() {
+  const el = document.getElementById('authError');
+  if (el) el.classList.add('visible');
+}
 let lastMessageCount = 0;
 let autoScroll = true;
 
@@ -796,7 +950,7 @@ function escapeHtml(s) {
 
 async function fetchStatus() {
   try {
-    const res = await fetch(BASE + '/api/status');
+    const res = await apiFetch('/api/status');
     const s = await res.json();
 
     const dot = document.getElementById('statusDot');
@@ -836,7 +990,7 @@ async function fetchStatus() {
 
 async function fetchChat() {
   try {
-    const res = await fetch(BASE + '/api/chat');
+    const res = await apiFetch('/api/chat');
     const data = await res.json();
     const messages = data.messages || [];
 
@@ -996,7 +1150,7 @@ async function sendMessage() {
   }
 
   try {
-    const res = await fetch(BASE + '/api/send', {
+    const res = await apiFetch('/api/send', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload)

@@ -15,6 +15,12 @@ namespace UnityEditor
         internal static void Tick() { update?.Invoke(); AjisaiFlow.UnityAgent.Editor.EditorCoroutineUtility.Tick(); }
     }
     internal static class Undo { internal static int GetCurrentGroup() => 0; }
+    internal static class EditorUtility
+    {
+        internal static bool DialogAnswer;
+        internal static int DialogCount;
+        internal static bool DisplayDialog(string title, string message, string ok, string cancel) { DialogCount++; return DialogAnswer; }
+    }
 }
 namespace AjisaiFlow.UnityAgent.Editor
 {
@@ -26,6 +32,7 @@ namespace AjisaiFlow.UnityAgent.Editor
         internal static void Warning(LogTag tag, string message) { }
         internal static void Error(LogTag tag, string message) { }
     }
+    internal static class L10n { internal static string M(string text) => text; }
     internal static class DeveloperMode { internal static bool IsDevBuild = false; }
     internal static class UpdateChecker { internal static string CurrentVersion => "test"; }
     internal static class AgentSettings
@@ -81,7 +88,11 @@ namespace AjisaiFlow.UnityAgent.Editor
 }
 namespace AjisaiFlow.UnityAgent.Editor.MCP
 {
-    internal static class MCPMainThreadWakeup { internal static void RequestTick() { } }
+    internal static class MCPMainThreadWakeup
+    {
+        internal static void RequestTick() { }
+        internal static bool TrySignalTick(out string error) { error = null; return true; }
+    }
     internal static class MainThreadWatchdog
     {
         internal const int DefaultStallThresholdMs = 5000;

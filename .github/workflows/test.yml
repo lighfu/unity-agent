@@ -34,6 +34,7 @@ jobs:
         with:
           dotnet-version: '9.0.x'
       - run: dotnet run --project Tests~/Core/Core.Tests.csproj --configuration Release
+      - run: dotnet run --project Tests~/LocalServerSecurity/LocalServerSecurity.Tests.csproj --configuration Release
       - run: dotnet run --project Tests~/MCPClient/MCPClient.Tests.csproj --configuration Release
       - run: dotnet run --project Tests~/MCPBridge/MCPBridge.Tests.csproj --configuration Release
       - run: dotnet run --project Tests~/ToolResultPaging/ToolResultPaging.Tests.csproj --configuration Release

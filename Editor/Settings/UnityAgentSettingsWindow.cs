@@ -406,7 +406,7 @@ namespace AjisaiFlow.UnityAgent.Editor
 
             // ── Web server ──
             AddSectionLabel(parent, M("Web サーバー"),
-                M("外部ツールからHTTP経由でエージェントを操作するためのサーバー設定です。"));
+                M("ブラウザーからチャットを見たり送ったりする Web ダッシュボードの設定です。起動のたびにアクセス トークンを作り直し、トークン付きの URL をブラウザーで開きます。"));
 
             AddTextField(parent, M("ポート"), AgentSettings.WebServerPort.ToString(), v =>
             {
@@ -419,6 +419,23 @@ namespace AjisaiFlow.UnityAgent.Editor
 
             AddPasswordField(parent, M("パスワード"), AgentSettings.WebServerPassword, v =>
                 AgentSettings.WebServerPassword = v);
+
+            AddSwitchRow(parent, AgentSettings.WebServerAllowLan,
+                enabled => enabled
+                    ? M("LAN からの接続を受ける — 通信は暗号化されません")
+                    : M("この PC からの接続だけを受ける (127.0.0.1)"),
+                newVal => { AgentSettings.WebServerAllowLan = newVal; return newVal; });
+
+            if (AgentSettings.WebServerAllowLan)
+            {
+                var lanWarning = new MD3Banner(
+                    M("LAN の同じネットワークにいる人も、トークン付きの URL を知っていればダッシュボードを使えます。通信は暗号化されないので、信頼できるネットワークでだけ使ってください。ダッシュボードを次に起動したときから反映されます。"),
+                    MD3Icon.Warning);
+                lanWarning.style.marginLeft = 12;
+                lanWarning.style.marginRight = 12;
+                lanWarning.style.marginTop = 4;
+                parent.Add(lanWarning);
+            }
         }
 
         // ═══════════════════════════════════════════════════════
@@ -1388,6 +1405,39 @@ namespace AjisaiFlow.UnityAgent.Editor
             statusLabel.style.marginLeft = 12;
             statusLabel.style.marginTop = 8;
             parent.Add(statusLabel);
+
+            // ペアリング: 初めて接続した拡張機能は、Unity の確認で許可したときだけ受ける。
+            bool isPaired = Providers.BrowserBridge.BrowserBridgeServerManager.IsPaired;
+            var pairingLabel = new MD3Text(
+                isPaired
+                    ? M("ペアリング: 済み (この PC の拡張機能だけが接続できます)")
+                    : M("ペアリング: まだ (拡張機能が初めて接続したときに確認を出します)"),
+                MD3TextStyle.BodySmall, color: _theme.OnSurfaceVariant);
+            pairingLabel.style.marginLeft = 12;
+            pairingLabel.style.marginTop = 4;
+            parent.Add(pairingLabel);
+
+            if (isPaired)
+            {
+                var unpairBtn = new MD3Button(M("ペアリングを解除"), MD3ButtonStyle.Outlined);
+                unpairBtn.style.marginLeft = 12;
+                unpairBtn.style.marginRight = 12;
+                unpairBtn.style.marginTop = 4;
+                unpairBtn.clicked += () =>
+                {
+                    Providers.BrowserBridge.BrowserBridgeServerManager.ResetPairing();
+                    RebuildContentArea();
+                };
+                parent.Add(unpairBtn);
+            }
+
+            // 「パッケージ化されていない拡張機能を読み込む」で入れた開発版は、ウェブストア版と ID が違う。
+            AddTextField(parent, M("追加で許可する拡張機能 ID (開発版)"),
+                Providers.BrowserBridge.BrowserBridgeServerManager.ExtraExtensionIds, v =>
+                {
+                    Providers.BrowserBridge.BrowserBridgeServerManager.ExtraExtensionIds = v;
+                    // 待ち受け中のサーバーは起動時に読んだ値を使うので、次の起動から反映される。
+                });
 
             // Chrome Web Store check (once)
             if (!_storeCheckDone && _storeCheckRequest == null)
