@@ -1,4 +1,6 @@
 ﻿{
+  "更新を自動で確認する": "Tự động kiểm tra bản cập nhật",
+  "オフにすると、起動時と定期的な更新確認の通信、更新のお知らせを止めます。「更新確認」ボタンはオフでも使えます。": "Khi tắt, việc kiểm tra lúc khởi động và định kỳ cùng thông báo cập nhật sẽ dừng. Nút \"更新確認\" vẫn sử dụng được.",
   "⚠ 会話ログ送信が有効です — 個人情報を入力しないでください": "⚠ Gửi nhật ký cuộc trò chuyện đã được bật — Không nhập thông tin cá nhân",
   "⚠ 個人情報を含むメッセージを入力しないでください。送信されたログは製品改善にのみ使用されます。": "⚠ Không nhập tin nhắn chứa thông tin cá nhân. Nhật ký được gửi chỉ được sử dụng để cải thiện sản phẩm.",
   "✨ 考え中{0}": "✨ Đang suy nghĩ{0}",

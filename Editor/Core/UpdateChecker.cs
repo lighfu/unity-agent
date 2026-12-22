@@ -83,6 +83,8 @@ namespace AjisaiFlow.UnityAgent.Editor
         {
             EditorApplication.update -= CheckOnce;
 
+            if (!AgentSettings.AutoUpdateCheck) return;
+
             // Skip if checked within 24 hours
             var lastCheck = SettingsStore.GetString(PrefLastCheck, "");
             if (DateTime.TryParse(lastCheck, CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind, out var lastTime) &&

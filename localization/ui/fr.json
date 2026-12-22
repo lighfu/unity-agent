@@ -347,6 +347,8 @@
   "後で": "Plus tard",
   "更新": "Mettre à jour",
   "更新を確認": "Vérifier les Mises à jour",
+  "更新を自動で確認する": "Rechercher automatiquement les mises à jour",
+  "オフにすると、起動時と定期的な更新確認の通信、更新のお知らせを止めます。「更新確認」ボタンはオフでも使えます。": "Si cette option est désactivée, les vérifications au démarrage et périodiques ainsi que les notifications de mise à jour sont arrêtées. Le bouton « Vérification de Mise à jour » reste utilisable.",
   "更新確認": "Vérification de Mise à jour",
   "考え中{0}": "Réfléchit{0}",
   "高さオフセット": "Décalage de hauteur",

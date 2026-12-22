@@ -44,6 +44,7 @@ namespace AjisaiFlow.UnityAgent.Editor
         private const string ConsoleInfoKey = "UnityAgent_ConsoleInfo";
         private const string ConsoleDebugKey = "UnityAgent_ConsoleDebug";
         private const string DebugModeKey = "UnityAgent_DebugMode";
+        private const string AutoUpdateCheckKey = "UnityAgent_AutoUpdateCheck";
         private const string AllowRemoteInsecureHttpKey = "UnityAgent_AllowRemoteInsecureHttp";
         private const string ThemeModeKey = "UnityAgent_ThemeMode";
         private const string ThemeColorPrefix = "UnityAgent_ThemeColor_";
@@ -328,6 +329,16 @@ namespace AjisaiFlow.UnityAgent.Editor
         {
             get => SettingsStore.GetBool(AllowRemoteInsecureHttpKey, false);
             set => SettingsStore.SetBool(AllowRemoteInsecureHttpKey, value);
+        }
+
+        /// <summary>
+        /// 起動時と 1 時間ごとの自動更新確認を行うか。デフォルト true。
+        /// false でも手動の更新確認は使える。
+        /// </summary>
+        public static bool AutoUpdateCheck
+        {
+            get => SettingsStore.GetBool(AutoUpdateCheckKey, true);
+            set => SettingsStore.SetBool(AutoUpdateCheckKey, value);
         }
 
         public static int MaxContextTokens
