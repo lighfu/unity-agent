@@ -163,6 +163,11 @@ func (b *Bridge) scheduleLeaseExpiryLocked(lease *unityLease) {
 func (b *Bridge) admitUnityCall(call *pendingCall, token string) *callResult {
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	if b.ownerExited {
+		// The bridge is draining and about to exit; no editor will ever run this call.
+		denial := ownerExitResult(call)
+		return &denial
+	}
 	b.expireLeaseLocked(time.Now())
 	switch lease := b.lease; {
 	case lease == nil && token != "":

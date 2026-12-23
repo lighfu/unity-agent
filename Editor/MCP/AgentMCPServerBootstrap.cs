@@ -15,8 +15,9 @@ namespace AjisaiFlow.UnityAgent.Editor.MCP
     /// - <see cref="MCPServerMode.Bridge"/>: 別プロセスの bridge binary を spawn し、<see cref="AgentMCPBridgeClient.Connect"/> で TCP 接続
     ///
     /// Editor ドメインがロードされた時点で起動し、<c>beforeAssemblyReload</c> / <c>quitting</c>
-    /// で停止する。Bridge モードの場合、bridge プロセス自体は生存し続けるので
-    /// 次の reload 後に Connect が再呼出しされて即時復帰する。
+    /// で停止する。Bridge モードの場合、domain reload 中は bridge プロセスを保ち、
+    /// 次の reload 後に Connect が再呼出しされて即時復帰する。Editor 終了時は
+    /// bridge が Unity のプロセス終了を検出して終了する。
     ///
     /// Bridge モードでは接続後も監視 tick (<see cref="SupervisorTick"/>) を張り続け、
     /// bridge プロセスが落ちた場合はバックオフしながら再 spawn / 再接続を繰り返す。
@@ -26,6 +27,9 @@ namespace AjisaiFlow.UnityAgent.Editor.MCP
     [InitializeOnLoad]
     internal static class AgentMCPServerBootstrap
     {
+        // bridge 側 main.go の unityPIDEnv と同じ名前にする。
+        const string BridgeUnityPidEnv = "UNITY_AGENT_UNITY_PID";
+
         static AgentMCPServerBootstrap()
         {
             // delayCall waits for inspector updates, which can be deferred while unfocused.
@@ -473,6 +477,10 @@ namespace AjisaiFlow.UnityAgent.Editor.MCP
                 RedirectStandardOutput = false,
                 RedirectStandardError = false,
             };
+            // PID は --unity-pid ではなく環境変数で渡す。ビルドし直していない古い bridge は
+            // 未知のフラグで即終了するが、未知の環境変数なら無視して従来どおり動く。
+            using (var unityProcess = Process.GetCurrentProcess())
+                psi.EnvironmentVariables[BridgeUnityPidEnv] = unityProcess.Id.ToString();
             var proc = Process.Start(psi);
             if (proc == null)
                 throw new InvalidOperationException("Process.Start returned null.");
