@@ -1512,8 +1512,7 @@ namespace AjisaiFlow.UnityAgent.Editor
 
         private static string GetBrowserExtensionPath()
         {
-            string packageRoot = System.IO.Path.GetFullPath("Assets/紫陽花広場/UnityAgent");
-            return System.IO.Path.Combine(packageRoot, "BrowserExtension~");
+            return System.IO.Path.GetFullPath(System.IO.Path.Combine(PackagePaths.PackageRoot, "BrowserExtension~"));
         }
 
         // ═══════════════════════════════════════════════════════
