@@ -90,6 +90,7 @@ jobs:
             -x ".git/*" ".github/*" "README.md" "CHANGELOG.md" ".gitignore" \
             -x "SDK/*" "SDK.meta" \
             -x "Tests~/*" "BrowserExtension~/tests/*" \
+            -x "BrowserExtension~/PRIVACY_POLICY.md" \
             -x "docs/*" "docs.meta"
 
       - name: Verify packaged package.json

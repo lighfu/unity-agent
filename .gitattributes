@@ -1,3 +1,6 @@
 # Shell scripts must keep LF so they execute on Linux/macOS hosts
 # even when the repo is cloned on Windows with core.autocrlf=true.
 *.sh text eol=lf
+
+# Windows shortcuts keep CRLF in the release zip built on Linux.
+*.url text eol=crlf
