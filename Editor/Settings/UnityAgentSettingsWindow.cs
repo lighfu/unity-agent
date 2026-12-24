@@ -78,11 +78,6 @@ namespace AjisaiFlow.UnityAgent.Editor
         private bool _customThemeLoaded;
         private Color _seedColor;
 
-        // Chrome Web Store availability check
-        private static bool _storeCheckDone;
-        private static bool _storeAvailable;
-        private static UnityEngine.Networking.UnityWebRequest _storeCheckRequest;
-
         private const string ChromeStoreUrl =
             "https://chromewebstore.google.com/detail/enifhlicgonefacopanegifncpipiaam";
 
@@ -1402,66 +1397,24 @@ namespace AjisaiFlow.UnityAgent.Editor
                     // 待ち受け中のサーバーは起動時に読んだ値を使うので、次の起動から反映される。
                 });
 
-            // Chrome Web Store check (once)
-            if (!_storeCheckDone && _storeCheckRequest == null)
-            {
-                _storeCheckRequest = UnityEngine.Networking.UnityWebRequest.Get(ChromeStoreUrl);
-                _storeCheckRequest.timeout = 10;
-                _storeCheckRequest.SendWebRequest();
-                EditorApplication.update += PollStoreCheck;
-            }
+            var storeBtn = new MD3Button(M("Chrome Web Store から拡張機能をインストール"),
+                MD3ButtonStyle.Filled);
+            storeBtn.style.marginLeft = 12;
+            storeBtn.style.marginRight = 12;
+            storeBtn.style.marginTop = 8;
+            storeBtn.clicked += () => Application.OpenURL(ChromeStoreUrl);
+            parent.Add(storeBtn);
 
-            if (_storeAvailable)
-            {
-                var storeBtn = new MD3Button(M("Chrome Web Store から拡張機能をインストール"),
-                    MD3ButtonStyle.Filled);
-                storeBtn.style.marginLeft = 12;
-                storeBtn.style.marginRight = 12;
-                storeBtn.style.marginTop = 8;
-                storeBtn.clicked += () => Application.OpenURL(ChromeStoreUrl);
-                parent.Add(storeBtn);
-
-                var instrBanner = new MD3Banner(
-                    M("セットアップ手順:\n" +
-                      "1. 上のボタンから Chrome 拡張機能をインストール\n" +
-                      "2. gemini.google.com / chatgpt.com / copilot.microsoft.com を開く\n" +
-                      "3. 拡張機能のポップアップで接続状態を確認"),
-                    MD3Icon.Info);
-                instrBanner.style.marginLeft = 12;
-                instrBanner.style.marginRight = 12;
-                instrBanner.style.marginTop = 8;
-                parent.Add(instrBanner);
-            }
-            else
-            {
-                string extPath = GetBrowserExtensionPath();
-
-                var openBtn = new MD3Button(M("BrowserExtension~ をエクスプローラーで開く"),
-                    MD3ButtonStyle.Filled);
-                openBtn.style.marginLeft = 12;
-                openBtn.style.marginRight = 12;
-                openBtn.style.marginTop = 8;
-                openBtn.clicked += () => EditorUtility.RevealInFinder(extPath);
-                parent.Add(openBtn);
-
-                var pathLabel = new MD3Text(extPath, MD3TextStyle.BodySmall,
-                    color: _theme.OnSurfaceVariant);
-                pathLabel.style.marginLeft = 12;
-                pathLabel.style.marginRight = 12;
-                parent.Add(pathLabel);
-
-                var instrBanner = new MD3Banner(
-                    M("セットアップ手順:\n" +
-                      "1. chrome://extensions を開き「デベロッパーモード」を有効にする\n" +
-                      "2. 「パッケージ化されていない拡張機能を読み込む」→ 上記フォルダを選択\n" +
-                      "3. gemini.google.com / chatgpt.com / copilot.microsoft.com を開く\n" +
-                      "4. 拡張機能のポップアップで接続状態を確認"),
-                    MD3Icon.Info);
-                instrBanner.style.marginLeft = 12;
-                instrBanner.style.marginRight = 12;
-                instrBanner.style.marginTop = 8;
-                parent.Add(instrBanner);
-            }
+            var instrBanner = new MD3Banner(
+                M("セットアップ手順:\n" +
+                  "1. 上のボタンから Chrome 拡張機能をインストール\n" +
+                  "2. gemini.google.com / chatgpt.com / copilot.microsoft.com を開く\n" +
+                  "3. 拡張機能のポップアップで接続状態を確認"),
+                MD3Icon.Info);
+            instrBanner.style.marginLeft = 12;
+            instrBanner.style.marginRight = 12;
+            instrBanner.style.marginTop = 8;
+            parent.Add(instrBanner);
         }
 
         private double _bridgePollDeadline;
@@ -1497,22 +1450,6 @@ namespace AjisaiFlow.UnityAgent.Editor
             {
                 EditorApplication.update -= PollBridgeStatus;
             }
-        }
-
-        private void PollStoreCheck()
-        {
-            if (_storeCheckRequest == null || !_storeCheckRequest.isDone) return;
-            _storeAvailable = _storeCheckRequest.responseCode == 200;
-            _storeCheckDone = true;
-            _storeCheckRequest.Dispose();
-            _storeCheckRequest = null;
-            EditorApplication.update -= PollStoreCheck;
-            if (_settingsTabIndex == 1) RebuildContentArea();
-        }
-
-        private static string GetBrowserExtensionPath()
-        {
-            return System.IO.Path.GetFullPath(System.IO.Path.Combine(PackagePaths.PackageRoot, "BrowserExtension~"));
         }
 
         // ═══════════════════════════════════════════════════════
