@@ -473,3 +473,22 @@ test("background reuses a stored pairing token", () => {
   runtime.onConnect.emit(createPort());
   assert.equal(MockWebSocket.instances[0].url, `ws://127.0.0.1:6090/?token=${token}`);
 });
+
+test("background keeps the saved port when the extension is updated", () => {
+  const { runtime, storageState } = loadBackground({ port: 7001, connected: true });
+  runtime.onInstalled.emit({ reason: "update", previousVersion: "1.1.0" });
+
+  assert.equal(storageState.port, 7001);
+  assert.equal(storageState.connected, false);
+
+  runtime.onConnect.emit(createPort());
+  assert.equal(MockWebSocket.instances[0].url, "ws://127.0.0.1:7001/");
+});
+
+test("background uses the default port on a fresh install", () => {
+  const { runtime } = loadBackground({ port: undefined });
+  runtime.onInstalled.emit({ reason: "install" });
+
+  runtime.onConnect.emit(createPort());
+  assert.equal(MockWebSocket.instances[0].url, "ws://127.0.0.1:6090/");
+});
