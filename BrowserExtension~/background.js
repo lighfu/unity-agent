@@ -194,8 +194,10 @@ chrome.runtime.onConnect.addListener((p) => {
 // ─── Initialization ───
 
 chrome.runtime.onInstalled.addListener(() => {
-  chrome.storage.local.set({ port: 6090, connected: false });
-  console.log("[UnityAgent BG] Extension installed, default port: 6090");
+  // 拡張機能や Chrome の更新でも呼ばれる。ユーザーが変えたポートを消さないよう、port は書き込まない。
+  // 未設定のときの既定値 6090 は、読み込む側が持っている。
+  chrome.storage.local.set({ connected: false });
+  console.log("[UnityAgent BG] Extension installed or updated");
 });
 
 chrome.storage.local.get(["port", "bridgeToken"], (data) => {
