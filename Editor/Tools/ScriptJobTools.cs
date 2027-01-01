@@ -9,6 +9,7 @@ using System.Threading;
 using Stopwatch = System.Diagnostics.Stopwatch;
 
 using AjisaiFlow.UnityAgent.SDK;
+using AjisaiFlow.UnityAgent.Editor.MCP;
 
 namespace AjisaiFlow.UnityAgent.Editor.Tools
 {
@@ -163,6 +164,7 @@ Same risk tier as RunEditorScript: this is arbitrary code execution.",
                 SessionState.SetString(SessionIndexKey, string.Join(",", _receipts.Keys));
             }
             _runnable.Add(job);
+            ToolCallLedger.TrackReceipt(Invoker.CurrentCall, nameof(RunEditorScriptAsync), receipt.Id);
             EnsureDriver();
 
             Debug.Log($"[UnityAgent] RunEditorScriptAsync queued {receipt.Id}:\n{code}");
@@ -187,7 +189,8 @@ waitSeconds: block up to this long for the job to finish before answering (defau
 The console excerpt is a time window, not a capture: anything else that logged while the job ran
 appears too. Treat it as context, not as the job's own output — use the return value for that.
 
-An unknown jobId lists the ids currently known, which is also how you recover after losing one.
+jobId accepts the job id or its original RunEditorScriptAsync MCP callId. If a reply was lost,
+GetToolCallResult() lists recent calls with their job ids. An unknown jobId lists known jobs.
 Receipts survive a domain reload during the current editor session. A reload leaves a queued job
 as not_started or a running job as outcome_unknown. In MCP, polling can report progress while a
 synchronous script occupies the editor's main thread.")]
@@ -230,7 +233,7 @@ synchronous script occupies the editor's main thread.")]
 
         static bool TryFindReceipt(string jobId, out JobReceipt receipt, out string error)
         {
-            string id = (jobId ?? "").Trim();
+            string id = ToolCallLedger.ResolveReceiptId(nameof(RunEditorScriptAsync), (jobId ?? "").Trim());
             lock (_receiptLock)
             {
                 error = null;

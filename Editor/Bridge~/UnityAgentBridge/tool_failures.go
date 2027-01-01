@@ -28,6 +28,21 @@ func effectiveToolName(tool string, arguments json.RawMessage) string {
 	return tool
 }
 
+func interruptedCallHint(target, callID string) string {
+	const ready = "When the same Editor is ready (GetUnityConnectionStatus(waitSeconds:30)), "
+	switch {
+	case strings.EqualFold(target, "ApplyScriptChanges"):
+		return ready + "check the verdict with ExecuteUnityTool(name:'ApplyScriptChanges', arguments:{resumeId:'" +
+			callID + "'}). Do not start another import."
+	case strings.EqualFold(target, "RunEditorScriptAsync"):
+		return ready + "check ExecuteUnityTool(name:'GetJobResult', arguments:{jobId:'" +
+			callID + "'}). Verify the job's state before running the script again."
+	case target == "GetToolCallResult" || target == "GetJobResult":
+		return ready + "repeat the result lookup with the original ID."
+	}
+	return ""
+}
+
 func protocolToolFailure(tool string, res callResult) toolFailure {
 	reason := res.Reason
 	if reason == "" {
@@ -45,6 +60,9 @@ func protocolToolFailure(tool string, res callResult) toolFailure {
 		suggestion = "Read the outcome with GetToolCallResult(callId) before retrying; the call is not retried automatically."
 	case errCodeInterrupted:
 		suggestion = "Check GetUnityConnectionStatus and verify whether the original operation completed before retrying."
+		if res.Suggestion != "" {
+			suggestion = res.Suggestion
+		}
 	case errCodeLeaseConflict:
 		suggestion = "Check GetUnityLeaseStatus. Supply your current credential or wait for the reservation and outstanding calls to finish."
 	}

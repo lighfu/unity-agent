@@ -7,6 +7,7 @@ using System.Collections.Generic;
 using System.Text;
 
 using AjisaiFlow.UnityAgent.SDK;
+using AjisaiFlow.UnityAgent.Editor.MCP;
 
 namespace AjisaiFlow.UnityAgent.Editor.Tools
 {
@@ -129,15 +130,16 @@ settleSeconds (default 3, max 30): if no compile starts, how long after the refr
 waitSeconds (default 45): how long this call waits. settleSeconds + waitSeconds is capped at 50 s,
   because MCP clients drop a call at about 60 s; a cut is reported on a 'note:' line.
 maxErrors (default 20, 1..200): compile errors to list (the count is always complete).
-resumeId: the id of a run to keep waiting for ('last' = the newest run). With a resumeId nothing new is
+resumeId: a run id, its MCP callId, or 'last' (the newest run). With a resumeId nothing new is
   started and the other arguments except waitSeconds are ignored. A finished run's result can be read
   again any number of times in this editor session.
 
 A SUCCESSFUL COMPILE RELOADS THE DOMAIN, which ends any call that is still running. The first call
 usually comes back as '-32003 Unity reloaded the app domain while this call was running' (sometimes
 as verdict RUNNING with a resumeId). Either way the run kept going and is tracked across the reload:
-call ApplyScriptChanges(resumeId:'last') (or the resumeId shown) and it returns the final verdict once
-the reloaded editor is idle.
+use the returned resumeId or interrupted callId as resumeId to read that specific run once Unity is idle.
+If the client timed out, GetToolCallResult() lists recent calls and their resumeIds. Use 'last' only
+if you know the newest run is yours. Never start another import just to retrieve a verdict.
 
 The 'verdict:' line is one of:
   LOADED         — compiled and reloaded; the loaded MVIDs match the DLLs on disk. The new code runs.
@@ -188,12 +190,14 @@ a package's source path and imported assets.", Risk = ToolRisk.Caution, RiskExpl
             if (resuming)
             {
                 string id = resumeId.Trim();
-                run = string.Equals(id, "last", StringComparison.OrdinalIgnoreCase) ? LoadNewestApplyRun() : LoadApplyRun(id);
+                run = string.Equals(id, "last", StringComparison.OrdinalIgnoreCase)
+                    ? LoadNewestApplyRun() : LoadApplyRun(ToolCallLedger.ResolveReceiptId(nameof(ApplyScriptChanges), id));
                 if (run == null)
                 {
                     yield return ApplyWithNotes(notes, $"Error: unknown resumeId '{id}'. {DescribeKnownApplyRuns()} Runs are kept in SessionState: they survive domain reloads but not an editor restart, and only the newest {MaxRetainedRuns} are kept.\nverdict: {ScriptChangeVerdict.Error}");
                     yield break;
                 }
+                ToolCallLedger.TrackReceipt(Invoker.CurrentCall, nameof(ApplyScriptChanges), run.Id);
                 if (run.IsFinal)
                 {
                     yield return ApplyWithNotes(notes, run.FinalText);
@@ -246,6 +250,8 @@ a package's source path and imported assets.", Risk = ToolRisk.Caution, RiskExpl
                 }
 
                 run = StartApplyRun(names, assemblyNames, settleSeconds, maxErrors);
+                // Associate the run before Refresh, which can itself trigger a domain reload.
+                ToolCallLedger.TrackReceipt(Invoker.CurrentCall, nameof(ApplyScriptChanges), run.Id);
             }
 
             BeginApplyLiveWait(deadline);
@@ -905,8 +911,8 @@ a package's source path and imported assets.", Risk = ToolRisk.Caution, RiskExpl
             sb.AppendLine("elapsed: " + ApplyElapsedText(run, now) + " so far");
             if (run.Adopted) sb.AppendLine(ApplyAdoptedLine);
             if (run.CompilerErrorCount > 0) sb.AppendLine($"compileErrors so far: {run.CompilerErrorCount}");
-            sb.Append($"Call ApplyScriptChanges(resumeId:'{run.Id}') now. "
-                + "If the call fails because Unity is reloading (a dropped connection, or '-32003 Unity reloaded the app domain while this call was running'), call ApplyScriptChanges(resumeId:'last') again once Unity is back; the run keeps going across the reload.");
+            sb.Append($"Call ApplyScriptChanges(resumeId:'{run.Id}') to check this run. "
+                + "If Unity reloads, use the same resumeId after reconnecting. This does not start another import.");
             return sb.ToString();
         }
 

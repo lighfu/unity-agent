@@ -179,6 +179,29 @@ namespace AjisaiFlow.UnityAgent.Editor.Tools
         public static readonly string BigText = string.Join("\n", System.Linq.Enumerable.Select(System.Linq.Enumerable.Range(0, 300), i => "ledger line " + i)) + "\n";
         [AgentTool("ledger gated fixture", Risk = ToolRisk.Safe)]
         public static IEnumerator GetLedgerGatedFixture() { Runs++; while (!Release) yield return null; yield return BigText; }
+        [AgentTool("script import", Risk = ToolRisk.Caution)]
+        public static IEnumerator ApplyScriptChanges(string resumeId = "")
+        {
+            MCP.ToolCallLedger.TrackReceipt(MCP.Invoker.CurrentCall, nameof(ApplyScriptChanges), resumeId);
+            yield return null;
+            yield return MCP.Invoker.CurrentCall?.CallId;
+        }
+        [AgentTool("script queue", Risk = ToolRisk.Dangerous)]
+        public static string RunEditorScriptAsync()
+        {
+            MCP.ToolCallLedger.TrackReceipt(MCP.Invoker.CurrentCall, nameof(RunEditorScriptAsync), "job-33333333");
+            return "jobId: job-33333333";
+        }
+    }
+    public static class ConsoleTools
+    {
+        [AgentTool("Read console entries.", Risk = ToolRisk.Safe)]
+        public static string GetConsoleLogs(string severity = "all", int maxEntries = 50) => severity;
+    }
+    public static class InspectorTools
+    {
+        [AgentTool("List all components on a GameObject.", Risk = ToolRisk.Safe)]
+        public static string InspectGameObject(string gameObjectName) => gameObjectName;
     }
     // #36 target-argument alias fixtures. Descriptions must not mention paging (search-order checks).
     public static class AliasFixtureTools

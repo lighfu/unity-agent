@@ -87,7 +87,7 @@ namespace AjisaiFlow.UnityAgent.Editor.MCP
                     ? $"Did you mean: {string.Join(", ", suggestions)}"
                     : "No matching tool.";
                 AgentLogger.Warning(LogTag.MCP, $"Tool not found: '{call.ToolName}'. {detail}");
-                call.SetError($"Tool '{call.ToolName}' not found.", detail, -32601);
+                call.SetError(ToolNotFoundMessage(call.ToolName, suggestions), detail, -32601);
                 return;
             }
 
@@ -140,7 +140,10 @@ namespace AjisaiFlow.UnityAgent.Editor.MCP
                 AgentLogger.Debug(LogTag.MCP,
                     $"invoke START tool={method.Name} risk={info.resolvedRisk} external={info.isExternal} params={method.GetParameters().Length} argsBytes={argsJson.Length} args={Truncate(argsJson, 400)}");
                 AgentLogger.Info(LogTag.MCP, $"Executing: {method.Name}");
-                rawResult = method.Invoke(null, typedArgs);
+                var previous = _currentCall;
+                _currentCall = call.Record;
+                try { rawResult = method.Invoke(null, typedArgs); }
+                finally { _currentCall = previous; }
             }
             catch (TargetInvocationException tex)
             {
@@ -248,6 +251,11 @@ namespace AjisaiFlow.UnityAgent.Editor.MCP
             call.SetResult(resultText);
         }
 
+        // Scope the record to one invocation or MoveNext, never across a yield. Other tools can run between
+        // editor ticks, and a nested editor update must restore its caller's record.
+        [ThreadStatic] static ToolCallLedger.Record _currentCall;
+        internal static ToolCallLedger.Record CurrentCall => _currentCall;
+
         static IEnumerator RunAsyncTool(string toolName, IEnumerator inner, PendingCall call, int groupBefore, Stopwatch sw)
         {
             string asyncResult = null;
@@ -257,7 +265,10 @@ namespace AjisaiFlow.UnityAgent.Editor.MCP
                 bool hasMore;
                 try
                 {
-                    hasMore = inner.MoveNext();
+                    var previous = _currentCall;
+                    _currentCall = call.Record;
+                    try { hasMore = inner.MoveNext(); }
+                    finally { _currentCall = previous; }
                 }
                 catch (Exception ex)
                 {
@@ -622,7 +633,7 @@ namespace AjisaiFlow.UnityAgent.Editor.MCP
         /// トップレベルの呼び出しと、ExecuteUnityTool が rewrite した後の両方から呼ばれる。
         /// ExecuteUnityTool 自体はここでは扱わない (rewrite の前に Invoke 側で処理する)。
         /// </summary>
-        static readonly string[] SearchToolArguments = { "query", "limit", "offset" };
+        static readonly string[] SearchToolArguments = { "query", "limit", "offset", "format" };
         static readonly string[] DescribeToolArguments = { "name" };
 
         static bool TryInvokeMetaTool(PendingCall call)
@@ -633,6 +644,10 @@ namespace AjisaiFlow.UnityAgent.Editor.MCP
             {
                 string searchError = Invoker.CheckKnownArguments("SearchUnityTool", call.Arguments, SearchToolArguments, ignoreCase: true);
                 string queryKey = searchError == null ? ToolResultRequest.ResolveKey(call.Arguments, "query", true, out searchError) : null;
+                string formatKey = searchError == null ? ToolResultRequest.ResolveKey(call.Arguments, "format", true, out searchError) : null;
+                string format = formatKey == null ? "text" : call.Arguments[formatKey].AsString;
+                if (searchError == null && format != "text" && format != "json")
+                    searchError = "Error: SearchUnityTool format must be 'text' or 'json'.";
                 int limit = 20, offset = 0;
                 if (searchError != null
                     || !ToolResultRequest.ReadInteger(call.Arguments, "limit", 20, out limit, out searchError, ignoreCase: true)
@@ -649,7 +664,7 @@ namespace AjisaiFlow.UnityAgent.Editor.MCP
                 }
                 var sw = Stopwatch.StartNew();
                 AgentLogger.Info(LogTag.MCP, $"Executing: {call.ToolName}");
-                string res = Handlers.ImplSearchTool(query, limit, offset);
+                string res = Handlers.ImplSearchTool(query, limit, offset, format == "json");
                 sw.Stop();
                 AgentLogger.Debug(LogTag.MCP, $"meta SearchUnityTool query=\"{Truncate(query, 80)}\" limit={limit} textBytes={res.Length} elapsed={sw.ElapsedMilliseconds}ms");
                 call.SetResult(res);
@@ -689,13 +704,23 @@ namespace AjisaiFlow.UnityAgent.Editor.MCP
             return null;
         }
 
-        static List<string> SuggestSimilar(string name)
+        internal static string ToolNotFoundMessage(string name, List<string> suggestions) =>
+            $"Tool '{name}' not found. " + (suggestions.Count == 0
+                ? "Search by keyword with SearchUnityTool." : "Did you mean: " + string.Join(", ", suggestions));
+
+        internal static List<string> SuggestSimilar(string name)
         {
+            var exposeRisk = AgentSettings.MCPServerExposeRisk;
             return ToolRegistry.GetAllTools()
-                .Where(t => t.method != null)
+                .Where(t => t.method != null && (int)t.resolvedRisk <= (int)exposeRisk
+                    && AgentSettings.IsToolEnabled(t.method.Name, t.isExternal))
                 .Select(t => t.method.Name)
-                .Where(n => n.IndexOf(name, StringComparison.OrdinalIgnoreCase) >= 0
-                         || name.IndexOf(n, StringComparison.OrdinalIgnoreCase) >= 0)
+                .Where(n => Handlers.IsComponentLookup(name, n)
+                         || n.IndexOf(name, StringComparison.OrdinalIgnoreCase) >= 0
+                         || name.IndexOf(n, StringComparison.OrdinalIgnoreCase) >= 0
+                         || (name.Length >= 5 && name.Length <= 128 && EditDistance(name, n, 2) <= 2))
+                .OrderByDescending(n => Handlers.IsComponentLookup(name, n))
+                .ThenBy(n => n, StringComparer.Ordinal)
                 .Take(5)
                 .ToList();
         }

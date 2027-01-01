@@ -77,6 +77,14 @@ Download the latest zip from [Releases](https://github.com/lighfu/unity-agent/re
 
 > Destructive operations (e.g. deletions) prompt for confirmation before running.
 
+### Discover tools and resume MCP work
+
+Pass `{"query":"GetConsoleLogs InspectGameObject","format":"json","limit":2}` to `SearchUnityTool` to get each match's risk, required arguments, types and defaults. To continue the search, use `page.nextOffset` as `offset`.
+
+In Bridge mode, `GetUnityConnectionStatus` accepts `{"waitSeconds":30}` during compilation or reconnection. Check `readiness` before proceeding. A dialog returns `dialog_wait` immediately and a timeout returns the latest status.
+
+After a domain reload, reconnect to the same Editor and use the interrupted call's `callId` as `ApplyScriptChanges.resumeId` or, for a `RunEditorScriptAsync` job, as `GetJobResult.jobId`. If the client lost the ID, send `{"name":"GetToolCallResult","arguments":{}}` to `ExecuteUnityTool` to list recent calls. If the record has expired, verify the project state before repeating the work.
+
 ## Requirements
 
 - Unity **2022.3** or newer

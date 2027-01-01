@@ -101,6 +101,7 @@ namespace AjisaiFlow.UnityAgent.Editor
             ("SceneTools", "RenameGameObject", "currentName") => "gameObjectName",
             ("InspectorTools" or "ComponentTools" or "PrefabTools", _, "gameObjectName") => "name",
             ("InspectorTools", "SetActive", "active") => "isActive",
+            ("ConsoleTools", "GetConsoleLogs", "severity") => "logType",
             _ => null,
         };
 

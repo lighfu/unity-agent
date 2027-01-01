@@ -94,6 +94,67 @@ func writeUnityFrame(t *testing.T, unity net.Conn, msg wireMsg) {
 	}
 }
 
+func TestApplyReloadGivesExactRecoveryInMessageAndData(t *testing.T) {
+	bridge := newBridge("secret")
+	unity, reader := startFakeUnity(t, bridge)
+	replies := startLedgerCall(t, bridge, context.Background(),
+		`{"name":"ApplyScriptChanges","arguments":{"assemblyNames":"private-input"}}`)
+	call := readUnityFrame(t, unity, reader)
+	writeUnityFrame(t, unity, wireMsg{Type: "shutdown", Reason: "domain_reload"})
+	_ = unity.Close()
+	reply := awaitLedgerReply(t, replies)
+	if reply.Error == nil || reply.Error.Code != errCodeInterrupted || reply.Error.Data.CallID != call.ID {
+		t.Fatalf("wrong reload response: %+v", reply.Error)
+	}
+	for _, hint := range []string{reply.Error.Message, strings.Join(reply.Error.Data.Suggestions, " ")} {
+		if !strings.Contains(hint, "ApplyScriptChanges") || !strings.Contains(hint, "resumeId:'"+call.ID+"'") ||
+			!strings.Contains(hint, "GetUnityConnectionStatus") || strings.Contains(hint, "private-input") {
+			t.Fatalf("wrong recovery hint: %s", hint)
+		}
+	}
+	if !strings.Contains(reply.Error.Data.Detail, "GetToolCallResult") || strings.Contains(reply.Error.Data.Detail, "CompareAssemblyBaseline") {
+		t.Fatalf("wrong fallback: %s", reply.Error.Data.Detail)
+	}
+	assertNotPending(t, bridge, call.ID)
+}
+
+func TestInterruptedScriptJobOnTransportClose(t *testing.T) {
+	bridge := newBridge("secret")
+	unity, reader := startFakeUnity(t, bridge)
+	replies := startLedgerCall(t, bridge, context.Background(),
+		`{"name":"RunEditorScriptAsync","arguments":{"code":"private-input"}}`)
+	call := readUnityFrame(t, unity, reader)
+	_ = unity.Close()
+	reply := awaitLedgerReply(t, replies)
+	if reply.Error == nil || reply.Error.Code != errCodeInterrupted || !strings.Contains(reply.Error.Message, "connection lost") ||
+		!strings.Contains(reply.Error.Message, "GetJobResult', arguments:{jobId:'"+call.ID+"'") ||
+		strings.Contains(reply.Error.Message, "private-input") {
+		t.Fatalf("wrong script recovery response: %+v", reply.Error)
+	}
+	assertNotPending(t, bridge, call.ID)
+}
+
+func TestEditorQuitDoesNotSuggestResumingSessionState(t *testing.T) {
+	bridge := newBridge("secret")
+	unity, reader := startFakeUnity(t, bridge)
+	replies := startLedgerCall(t, bridge, context.Background(),
+		`{"name":"ApplyScriptChanges","arguments":{}}`)
+	call := readUnityFrame(t, unity, reader)
+	writeUnityFrame(t, unity, wireMsg{Type: "shutdown", Reason: "editor_quit"})
+	_ = unity.Close()
+	reply := awaitLedgerReply(t, replies)
+	if reply.Error == nil || reply.Error.Code != errCodeInterrupted || reply.Error.Data.CallID != "" ||
+		!strings.Contains(reply.Error.Message, "editor quit") {
+		t.Fatalf("wrong quit response: %+v", reply.Error)
+	}
+	for _, text := range []string{reply.Error.Message, reply.Error.Data.Detail, strings.Join(reply.Error.Data.Suggestions, " ")} {
+		if strings.Contains(text, "resumeId") || strings.Contains(text, "GetToolCallResult") || strings.Contains(text, call.ID) {
+			t.Fatalf("cannot resume after an Editor quit: %s", text)
+		}
+	}
+	assertNotPending(t, bridge, call.ID)
+}
+
 type syncBuffer struct {
 	mu  sync.Mutex
 	buf bytes.Buffer

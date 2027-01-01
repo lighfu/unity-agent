@@ -110,6 +110,10 @@ func TestPagingSchemasKeepEditorToolSurfaceAndEnvelopeDefaults(t *testing.T) {
 			}
 		}
 		if tool["name"] == "SearchUnityTool" {
+			format := properties["format"].(map[string]any)
+			if format["default"] != "text" || !reflect.DeepEqual(format["enum"], []any{"text", "json"}) {
+				t.Fatal("Search schema formats mismatch")
+			}
 			if properties["offset"].(map[string]any)["default"] != 0 || properties["limit"].(map[string]any)["maximum"] != 200 {
 				t.Fatal("Search schema paging mismatch")
 			}

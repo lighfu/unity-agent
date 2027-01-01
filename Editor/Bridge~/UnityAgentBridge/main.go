@@ -111,6 +111,7 @@ type callResult struct {
 	Text          string
 	Error         string
 	Reason        string
+	Suggestion    string // optional recovery step for this particular failure
 	ErrCode       int
 	Data          string // JSON-RPC error.data: guidance for the caller, never shown on success
 	Failure       *toolFailure
@@ -706,44 +707,36 @@ func (b *Bridge) failInterruptedCalls(conn net.Conn, reason string) {
 	now := time.Now()
 	for _, call := range interrupted {
 		age := now.Sub(call.Created).Round(100 * time.Millisecond)
-		// Neutral on purpose: Unity may still finish the call (connection replaced), or abort it
-		// while it was still queued, so the ledger can report any state after reconnecting.
-		ledgerNote := fmt.Sprintf(" callId: %s. After Unity reconnects, read its state with "+
-			"ExecuteUnityTool(name:'GetToolCallResult', arguments:{callId:'%s'}) before re-running it.", call.ID, call.ID)
-		var res callResult
-		if reason == "domain_reload" {
-			res = callResult{
-				OK:        false,
-				ErrCode:   errCodeInterrupted,
-				CallID:    call.ID,
-				CallState: "unknown",
-				Error:     "Unity reloaded the app domain while this call was running",
-				Data: fmt.Sprintf("Tool '%s' was interrupted by a domain reload after %s. "+
-					"Unity usually reconnects within ~10 s. Calls made while Unity is disconnected "+
-					"are queued and answered on reconnect, so call CompareAssemblyBaseline / "+
-					"GetConsoleLogs now instead of polling. The interrupted call was NOT re-sent.%s",
-					call.Tool, age, ledgerNote),
+		target := effectiveToolName(call.Tool, call.Args)
+		res := callResult{ErrCode: errCodeInterrupted}
+		switch reason {
+		case "editor_quit":
+			res.Error = "Unity editor quit while this call was running"
+			res.Data = fmt.Sprintf("Tool '%s' was interrupted after %s because the Unity editor is "+
+				"quitting. The call was NOT re-sent, and it may or may not have taken effect. "+
+				"The bridge exits once the editor process ends.", target, age)
+			res.Suggestion = "Restart Unity and check whether the operation completed before retrying."
+		case "domain_reload":
+			res.Error = "Unity reloaded the app domain while this call was running"
+			res.Data = fmt.Sprintf("Tool '%s' was interrupted by a domain reload after %s. The call was NOT re-sent.", target, age)
+			if strings.EqualFold(target, "RefreshAssetDatabase") {
+				res.Data += " Check CompareAssemblyBaseline and GetConsoleLogs after reconnecting."
 			}
-		} else if reason == "editor_quit" {
-			res = callResult{
-				OK:      false,
-				ErrCode: errCodeInterrupted,
-				Error:   "Unity editor quit while this call was running",
-				Data: fmt.Sprintf("Tool '%s' was interrupted after %s because the Unity editor is "+
-					"quitting. The call was NOT re-sent, and it may or may not have taken effect. "+
-					"The bridge exits once the editor process ends.", call.Tool, age),
+		default:
+			res.Error = "Unity connection lost while this call was running"
+			res.Data = fmt.Sprintf("Tool '%s' was interrupted after %s. Unity did not confirm a domain reload. "+
+				"The call was NOT re-sent.%s", target, age, reasonSuffix(reason))
+		}
+		if reason != "editor_quit" {
+			// The shutdown frame can be lost during a reload. Some clients show only error.message.
+			res.CallID, res.CallState = call.ID, "unknown"
+			res.Suggestion = interruptedCallHint(target, call.ID)
+			if res.Suggestion != "" {
+				res.Error += ". " + res.Suggestion
 			}
-		} else {
-			res = callResult{
-				OK:        false,
-				ErrCode:   errCodeInterrupted,
-				CallID:    call.ID,
-				CallState: "unknown",
-				Error:     "Unity connection lost while this call was running",
-				Data: fmt.Sprintf("Tool '%s' was interrupted after %s: the Unity connection closed "+
-					"without a shutdown notice, so this was not a planned reload — Unity may have "+
-					"crashed or been killed. The call was NOT re-sent."+
-					"%s%s", call.Tool, age, reasonSuffix(reason), ledgerNote),
+			if !answeredOffMainThread(target) {
+				res.Data += fmt.Sprintf(" callId: %s. After Unity reconnects, read its state with "+
+					"ExecuteUnityTool(name:'GetToolCallResult', arguments:{callId:'%s'}) before re-running it.", call.ID, call.ID)
 			}
 		}
 		log.Printf("[bridge] failing interrupted call id=%s tool=%s age=%s reason=%q",
@@ -1258,13 +1251,14 @@ func (b *Bridge) handleToolsList() map[string]any {
 		"tools": append([]any{
 			map[string]any{
 				"name":        "SearchUnityTool",
-				"description": "Search for Unity Editor tools by keyword.",
+				"description": "Search Unity tools by keyword or space-separated names. Use format='json' for risk and inputSchema (required, types and defaults) of several tools at once. Continue with offset=page.nextOffset.",
 				"inputSchema": map[string]any{
 					"type": "object",
 					"properties": map[string]any{
 						"query":  map[string]any{"type": "string"},
 						"limit":  map[string]any{"type": "integer", "default": 20, "minimum": 1, "maximum": 200},
 						"offset": map[string]any{"type": "integer", "default": 0, "minimum": 0},
+						"format": map[string]any{"type": "string", "enum": []any{"text", "json"}, "default": "text"},
 					},
 					"required": []any{"query"},
 				},
@@ -1331,9 +1325,18 @@ func (b *Bridge) handleToolsList() map[string]any {
 			map[string]any{
 				"name": unityConnectionStatusTool,
 				"description": "Check Bridge liveness and Unity readiness, including reconnects, compilation and dialogs. " +
-					"This call responds even while Unity is disconnected. If readiness is dialog_wait, use ExecuteUnityTool " +
+					"Use waitSeconds during reloads or compilation to avoid repeated polling. If readiness is dialog_wait, use ExecuteUnityTool " +
 					"with GetEditorState or AnswerModalDialog (dryRun=true) to inspect the dialog.",
-				"inputSchema": map[string]any{"type": "object", "properties": map[string]any{}},
+				"inputSchema": map[string]any{
+					"type":                 "object",
+					"additionalProperties": false,
+					"properties": map[string]any{
+						"waitSeconds": map[string]any{
+							"type": "integer", "default": 0, "minimum": 0, "maximum": maxUnityStatusWaitSeconds,
+							"description": "0 returns immediately, even if Unity is offline. Wait up to N seconds for ready, dialog_wait or disconnected. Returns the latest status on timeout.",
+						},
+					},
+				},
 			},
 		}, unityLeaseTools()...),
 	}
@@ -1380,16 +1383,17 @@ func (b *Bridge) handleToolsCallContext(w http.ResponseWriter, req rpcRequest, c
 		// follows the same rule so a call never silently drops what the caller sent. The
 		// suggestion is Bridge-local: the generic -32602 hint points at DescribeUnityTool, which
 		// does not know this tool and cannot answer when Unity is unreachable.
-		if msg := noArgumentsError(unityConnectionStatusTool, params.Arguments); msg != "" {
+		wait, msg := unityStatusWait(params.Arguments)
+		if msg != "" {
 			writeJSONRPCError(w, req.ID, -32602, msg, toolFailure{
 				Kind:        "json_rpc",
 				Tool:        unityConnectionStatusTool,
 				Reason:      msg,
-				Suggestions: []string{"Call GetUnityConnectionStatus with no arguments ({})."},
+				Suggestions: []string{fmt.Sprintf("Call GetUnityConnectionStatus with no arguments ({}) or waitSeconds (integer, 0 to %d).", maxUnityStatusWaitSeconds)},
 			})
 			return
 		}
-		b.writeUnityConnectionStatus(w, req.ID)
+		b.writeUnityConnectionStatus(w, req.ID, ctx, wait)
 		return
 	}
 	var metaToken string

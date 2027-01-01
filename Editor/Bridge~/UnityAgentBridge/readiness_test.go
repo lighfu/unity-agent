@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -93,6 +94,11 @@ func postStatusTestRPC(bridge *Bridge, payload string) *httptest.ResponseRecorde
 func getStatusThroughMCP(t *testing.T, bridge *Bridge) unityConnectionStatus {
 	t.Helper()
 	rec := postStatusTestRPC(bridge, `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"GetUnityConnectionStatus","arguments":{}}}`)
+	return decodeStatus(t, rec)
+}
+
+func decodeStatus(t *testing.T, rec *httptest.ResponseRecorder) unityConnectionStatus {
+	t.Helper()
 	var reply struct {
 		Result struct {
 			Content []struct{ Text string }
@@ -156,12 +162,12 @@ func TestUnityConnectionStatusRejectsUnknownArguments(t *testing.T) {
 
 	rejected := decode(call(`{"x":1}`))
 	if rejected.Error == nil || rejected.Error.Code != -32602 || !strings.Contains(rejected.Error.Message, "unknown argument 'x'") ||
-		!strings.Contains(rejected.Error.Message, "takes no arguments") || rejected.Error.Data.Tool != unityConnectionStatusTool {
+		!strings.Contains(rejected.Error.Message, "Accepted: waitSeconds") || rejected.Error.Data.Tool != unityConnectionStatusTool {
 		t.Fatalf("unknown argument was not rejected: %+v", rejected)
 	}
 	// The hint must not send the caller to Unity's DescribeUnityTool, which does not know this
 	// Bridge-local tool and is unreachable in the very case this tool exists for.
-	if len(rejected.Error.Data.Suggestions) != 1 || !strings.Contains(rejected.Error.Data.Suggestions[0], "with no arguments") ||
+	if len(rejected.Error.Data.Suggestions) != 1 || !strings.Contains(rejected.Error.Data.Suggestions[0], "waitSeconds") ||
 		strings.Contains(strings.Join(rejected.Error.Data.Suggestions, " "), "DescribeUnityTool") {
 		t.Fatalf("rejection carries a misleading suggestion: %+v", rejected.Error.Data.Suggestions)
 	}
@@ -176,10 +182,132 @@ func TestUnityConnectionStatusRejectsUnknownArguments(t *testing.T) {
 		!strings.Contains(bounded.Error.Message, "and 2 more") {
 		t.Fatalf("unknown-argument message is not bounded: %.300s", bounded.Error.Message)
 	}
-	for _, arguments := range []string{`{}`, `null`, ""} {
+	for _, arguments := range []string{`{}`, `null`, "", `{"waitSeconds":0}`} {
 		ok := decode(call(arguments))
 		if ok.Error != nil || ok.Result == nil || len(ok.Result.Content) != 1 {
 			t.Fatalf("arguments %q should be accepted: %+v", arguments, ok)
 		}
+	}
+	for _, value := range []string{`null`, `true`, `"1"`, `[]`, `{}`, `-1`, `1.5`, `51`, `1e999`} {
+		bad := decode(call(`{"waitSeconds":` + value + `}`))
+		if bad.Error == nil || bad.Error.Code != -32602 || !strings.Contains(bad.Error.Message, "waitSeconds") {
+			t.Fatalf("invalid waitSeconds %q: %+v", value, bad)
+		}
+	}
+	mixed := decode(call(`{"waitSeconds":1,"wait":1}`))
+	if mixed.Error == nil || mixed.Error.Code != -32602 || !strings.Contains(mixed.Error.Message, "unknown argument 'wait'") {
+		t.Fatalf("ignored extra argument: %+v", mixed)
+	}
+}
+
+func TestUnityConnectionStatusWaitSchema(t *testing.T) {
+	for _, raw := range newBridge("secret").handleToolsList()["tools"].([]any) {
+		tool := raw.(map[string]any)
+		if tool["name"] != unityConnectionStatusTool {
+			continue
+		}
+		schema := tool["inputSchema"].(map[string]any)
+		wait := schema["properties"].(map[string]any)["waitSeconds"].(map[string]any)
+		if schema["additionalProperties"] != false || wait["type"] != "integer" ||
+			wait["minimum"] != 0 || wait["maximum"] != 50 || wait["default"] != 0 {
+			t.Fatalf("wrong status schema: %#v", schema)
+		}
+		return
+	}
+	t.Fatal("missing connection status tool")
+}
+
+func TestUnityConnectionStatusWaitAcrossReload(t *testing.T) {
+	bridge := newBridge("secret")
+	bridge.unityDisconnectReason = "domain_reload"
+	done := make(chan *httptest.ResponseRecorder, 1)
+	go func() {
+		done <- postStatusTestRPC(bridge, `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"GetUnityConnectionStatus","arguments":{"waitSeconds":50}}}`)
+	}()
+	select {
+	case rec := <-done:
+		t.Fatalf("returned while reconnecting: %s", rec.Body)
+	case <-time.After(50 * time.Millisecond):
+	}
+	unity, _ := startFakeUnity(t, bridge)
+	if err := bridge.writeUnityMsg(unity, wireMsg{Type: "unity_status", Status: "ready"}); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case rec := <-done:
+		if s := decodeStatus(t, rec); !s.UnityConnected || s.Readiness != "ready" {
+			t.Fatalf("wrong status after reconnect: %+v", s)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("wait did not end when Unity was ready")
+	}
+	bridge.mu.Lock()
+	defer bridge.mu.Unlock()
+	if len(bridge.queueWhenDown) != 0 || len(bridge.pending) != 0 {
+		t.Fatal("waiting probe entered the Unity queue")
+	}
+}
+
+func TestUnityConnectionStatusWaitDeadlineAndCancellation(t *testing.T) {
+	bridge := newBridge("secret")
+	start := time.Now()
+	rec := postStatusTestRPC(bridge, `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"GetUnityConnectionStatus","arguments":{"waitSeconds":1}}}`)
+	if s := decodeStatus(t, rec); s.Readiness != "waiting_for_connection" || time.Since(start) < 950*time.Millisecond {
+		t.Fatalf("wait should return the current status at the deadline: %+v", s)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	start = time.Now()
+	bridge.waitForUnityConnectionStatus(ctx, 5*time.Second)
+	if time.Since(start) > time.Second {
+		t.Fatal("cancelled request continued waiting")
+	}
+}
+
+func TestUnityConnectionStatusWaitStopsForDialogOrShutdown(t *testing.T) {
+	bridge := newBridge("secret")
+	unity, _ := startFakeUnity(t, bridge)
+	if err := bridge.writeUnityMsg(unity, wireMsg{Type: "unity_status", Status: "dialog_wait"}); err != nil {
+		t.Fatal(err)
+	}
+	waitForMCPReadiness(t, bridge, "dialog_wait")
+	start := time.Now()
+	s := bridge.waitForUnityConnectionStatus(context.Background(), 3*time.Second)
+	if s.Readiness != "dialog_wait" || s.NextAction == "" || time.Since(start) > time.Second {
+		t.Fatalf("wait did not surface the dialog: %+v", s)
+	}
+	if err := bridge.writeUnityMsg(unity, wireMsg{Type: "shutdown", Reason: "disabled"}); err != nil {
+		t.Fatal(err)
+	}
+	_ = unity.Close()
+	waitForMCPReadiness(t, bridge, "disconnected")
+	start = time.Now()
+	s = bridge.waitForUnityConnectionStatus(context.Background(), 3*time.Second)
+	if s.DisconnectReason != "disabled" || time.Since(start) > time.Second {
+		t.Fatalf("wait did not surface the shutdown: %+v", s)
+	}
+}
+
+func TestUnityConnectionStatusWaitStopsWhenOwnerExits(t *testing.T) {
+	bridge := newBridge("secret")
+	bridge.unityDisconnectReason = "transport_closed"
+	done := make(chan *httptest.ResponseRecorder, 1)
+	go func() {
+		done <- postStatusTestRPC(bridge, `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"GetUnityConnectionStatus","arguments":{"waitSeconds":5}}}`)
+	}()
+	waitUntil(t, "status request in flight", func() bool {
+		bridge.mu.Lock()
+		defer bridge.mu.Unlock()
+		return bridge.mcpClientCount > 0
+	})
+	bridge.failCallsForOwnerExit()
+	select {
+	case rec := <-done:
+		s := decodeStatus(t, rec)
+		if s.UnityConnected || s.Readiness != "disconnected" || s.DisconnectReason != "editor_quit" {
+			t.Fatalf("did not report owner exit: %+v", s)
+		}
+	case <-time.After(ownerExitDrainTimeout):
+		t.Fatal("status request outlived the shutdown drain")
 	}
 }

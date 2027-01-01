@@ -59,8 +59,8 @@ namespace AjisaiFlow.UnityAgent.Editor.MCP
             ("name", JNode.Str("SearchUnityTool")),
             ("description", JNode.Str(
                 "Search for Unity Editor tools by keyword. Returns matching tool names with short descriptions. " +
-                "Use this first to discover which tool to call, then use DescribeUnityTool for parameter details, " +
-                "then ExecuteUnityTool to run it. Use offset to continue the matching tool list.")),
+                "Use format='json' for argument schemas of several tools at once, e.g. query='GetConsoleLogs InspectGameObject'. " +
+                "Use DescribeUnityTool for full documentation. Continue the search with offset=page.nextOffset.")),
             ("inputSchema", JNode.Obj(
                 ("type", JNode.Str("object")),
                 ("properties", JNode.Obj(
@@ -73,7 +73,12 @@ namespace AjisaiFlow.UnityAgent.Editor.MCP
                         ("minimum", JNode.Num(1)),
                         ("maximum", JNode.Num(200)),
                         ("default", JNode.Num(20)))),
-                    ("offset", JNode.Obj(("type", JNode.Str("integer")), ("minimum", JNode.Num(0)), ("default", JNode.Num(0))))
+                    ("offset", JNode.Obj(("type", JNode.Str("integer")), ("minimum", JNode.Num(0)), ("default", JNode.Num(0)))),
+                    ("format", JNode.Obj(
+                        ("type", JNode.Str("string")),
+                        ("enum", JNode.Arr(JNode.Str("text"), JNode.Str("json"))),
+                        ("default", JNode.Str("text")),
+                        ("description", JNode.Str("json returns tools with risk and inputSchema (required, types and defaults). Use a small limit for focused results."))))
                 )),
                 ("required", JNode.Arr(JNode.Str("query")))
             ))
@@ -89,7 +94,7 @@ namespace AjisaiFlow.UnityAgent.Editor.MCP
                 ("properties", JNode.Obj(
                     ("name", JNode.Obj(
                         ("type", JNode.Str("string")),
-                        ("description", JNode.Str("Exact tool name (case-sensitive). Obtain via SearchUnityTool.")))
+                        ("description", JNode.Str("Tool name (case-insensitive). Obtain via SearchUnityTool.")))
                     ))),
                 ("required", JNode.Arr(JNode.Str("name")))
             ))
@@ -162,16 +167,16 @@ namespace AjisaiFlow.UnityAgent.Editor.MCP
         // ─── Meta-tool implementations (called from Invoker) ───
 
         /// <summary>SearchUnityTool の実装。マッチしたツール名と概要を改行区切りで返す。</summary>
-        public static string ImplSearchTool(string query, int limit, int offset = 0)
+        public static string ImplSearchTool(string query, int limit, int offset = 0, bool json = false)
         {
             if (offset < 0 || limit < 1 || limit > ToolResultPager.MaximumLimit)
                 return "Error: SearchUnityTool offset must be non-negative and limit must be between 1 and 200.";
-            if (string.IsNullOrEmpty(query))
+            if (string.IsNullOrWhiteSpace(query))
                 return "Error: 'query' is required.";
 
             var exposeRisk = AgentSettings.MCPServerExposeRisk;
-            var q = query.Trim();
-            var matches = new List<(int score, string name, string desc, string category, ToolRisk risk)>();
+            var tokens = query.Split(new[] { ' ', ',', '\r', '\n', '\t' }, System.StringSplitOptions.RemoveEmptyEntries);
+            var matches = new List<(int score, string name, string desc, string category, ToolRisk risk, MethodInfo method)>();
             var seen = new HashSet<string>(System.StringComparer.Ordinal);
 
             foreach (var info in ToolRegistry.GetAllTools())
@@ -186,9 +191,9 @@ namespace AjisaiFlow.UnityAgent.Editor.MCP
                 string desc = info.attribute?.Description ?? "";
                 string category = info.attribute?.Category ?? "";
 
-                int score = MatchScore(name, desc, category, q);
+                int score = MatchScore(name, desc, category, tokens);
                 if (score > 0)
-                    matches.Add((score, name, desc, category, info.resolvedRisk));
+                    matches.Add((score, name, desc, category, info.resolvedRisk, method));
             }
 
             matches.Sort((a, b) =>
@@ -197,6 +202,33 @@ namespace AjisaiFlow.UnityAgent.Editor.MCP
                 return score != 0 ? score : System.StringComparer.Ordinal.Compare(a.name, b.name);
             });
             int take = offset < matches.Count ? System.Math.Min(limit, matches.Count - offset) : 0;
+
+            JNode Page(int returned)
+            {
+                int remaining = offset < matches.Count ? matches.Count - offset - returned : 0;
+                return JNode.Obj(("total", JNode.Num(matches.Count)), ("offset", JNode.Num(offset)),
+                    ("limit", JNode.Num(limit)), ("returned", JNode.Num(returned)), ("remaining", JNode.Num(remaining)),
+                    ("hasMore", JNode.Bool(remaining > 0)), ("nextOffset", remaining > 0 ? JNode.Num(offset + returned) : JNode.NullNode));
+            }
+
+            if (json)
+            {
+                // End a page between complete schemas so the default MCP text budget doesn't
+                // split JSON. A single oversized schema still uses normal snapshot paging.
+                var tools = JNode.Arr();
+                int budget = ToolResultPager.DefaultMaxChars - 256; // envelope and page metadata
+                for (int i = 0; i < take; i++)
+                {
+                    var m = matches[offset + i];
+                    var item = JNode.Obj(("name", JNode.Str(m.name)), ("risk", JNode.Str(m.risk.ToString())),
+                        ("category", JNode.Str(m.category)), ("description", JNode.Str(ShortDescription(m.desc))),
+                        ("inputSchema", Schema.BuildInputSchema(m.method)));
+                    budget -= item.ToJson().Length + 1;
+                    if (budget < 0 && i > 0) break;
+                    tools.AsArray.Add(item);
+                }
+                return JNode.Obj(("tools", tools), ("page", Page(tools.Count))).ToJson();
+            }
 
             var sb = new System.Text.StringBuilder();
             sb.Append($"Found {matches.Count} tools (showing {take}):\n\n");
@@ -208,25 +240,32 @@ namespace AjisaiFlow.UnityAgent.Editor.MCP
                 sb.Append($" (Risk: {m.risk})\n");
                 if (!string.IsNullOrEmpty(m.desc))
                 {
-                    string shortDesc = m.desc.Length > 180 ? m.desc.Substring(0, 180) + "..." : m.desc;
-                    sb.Append("    ").Append(shortDesc.Replace("\r", " ").Replace("\n", " ")).Append('\n');
+                    sb.Append("    ").Append(ShortDescription(m.desc)).Append('\n');
                 }
             }
-            int remaining = offset < matches.Count ? matches.Count - offset - take : 0;
-            sb.Append("\nPage: ").Append(JNode.Obj(("total", JNode.Num(matches.Count)), ("offset", JNode.Num(offset)),
-                ("limit", JNode.Num(limit)), ("returned", JNode.Num(take)), ("remaining", JNode.Num(remaining)),
-                ("hasMore", JNode.Bool(remaining > 0)), ("nextOffset", remaining > 0 ? JNode.Num(offset + take) : JNode.NullNode)).ToJson());
+            sb.Append("\nPage: ").Append(Page(take).ToJson());
             return sb.ToString();
         }
 
-        static int MatchScore(string name, string desc, string category, string query)
+        static string ShortDescription(string desc)
         {
-            var tokens = query.Split(new[] { ' ', ',' }, System.StringSplitOptions.RemoveEmptyEntries);
-            if (tokens.Length == 0) return 0;
+            if (desc.Length > 180)
+                desc = desc.Substring(0, char.IsHighSurrogate(desc[179]) ? 179 : 180) + "...";
+            return desc.Replace("\r", " ").Replace("\n", " ");
+        }
+
+        // Discovery hints only. Never execute a different tool on the caller's behalf.
+        internal static bool IsComponentLookup(string query, string name) =>
+            name == "InspectGameObject" && (string.Equals(query, "GetComponents", System.StringComparison.OrdinalIgnoreCase)
+                || string.Equals(query, "ListComponents", System.StringComparison.OrdinalIgnoreCase));
+
+        static int MatchScore(string name, string desc, string category, string[] tokens)
+        {
             int score = 0;
             foreach (var tok in tokens)
             {
-                if (string.IsNullOrWhiteSpace(tok)) continue;
+                if (string.Equals(name, tok, System.StringComparison.OrdinalIgnoreCase)) { score += 100; continue; }
+                if (IsComponentLookup(tok, name)) { score += 50; continue; }
                 if (name.IndexOf(tok, System.StringComparison.OrdinalIgnoreCase) >= 0) score += 10;
                 if (desc.IndexOf(tok, System.StringComparison.OrdinalIgnoreCase) >= 0) score += 3;
                 if (category.IndexOf(tok, System.StringComparison.OrdinalIgnoreCase) >= 0) score += 2;
@@ -244,7 +283,7 @@ namespace AjisaiFlow.UnityAgent.Editor.MCP
             {
                 var method = info.method;
                 if (method == null) continue;
-                if (!string.Equals(method.Name, name, System.StringComparison.Ordinal)) continue;
+                if (!string.Equals(method.Name, name, System.StringComparison.OrdinalIgnoreCase)) continue;
                 if (!AgentSettings.IsToolEnabled(method.Name, info.isExternal))
                     return $"Error: Tool '{name}' is disabled.";
                 if ((int)info.resolvedRisk > (int)exposeRisk)
@@ -296,7 +335,7 @@ namespace AjisaiFlow.UnityAgent.Editor.MCP
                     "ExecuteUnityTool(name=\"GetToolCallResult\", arguments={\"callId\":\"...\"}) before running the tool again.");
                 return sb.ToString();
             }
-            return $"Error: Tool '{name}' not found.";
+            return "Error: " + Invoker.ToolNotFoundMessage(name, Invoker.SuggestSimilar(name));
         }
 
         /// <summary>
@@ -335,6 +374,15 @@ namespace AjisaiFlow.UnityAgent.Editor.MCP
                 .Replace("\n", " ")
                 .Replace("\t", " ");
 
+            return JNode.Obj(
+                ("name", JNode.Str(method.Name)),
+                ("description", JNode.Str(desc)),
+                ("inputSchema", BuildInputSchema(method))
+            );
+        }
+
+        internal static JNode BuildInputSchema(MethodInfo method)
+        {
             var parameters = method.GetParameters();
             var propertyPairs = new List<(string, JNode)>();
             var required = new List<JNode>();
@@ -346,16 +394,10 @@ namespace AjisaiFlow.UnityAgent.Editor.MCP
                     required.Add(JNode.Str(p.Name));
             }
 
-            var inputSchema = JNode.Obj(
+            return JNode.Obj(
                 ("type", JNode.Str("object")),
                 ("properties", JNode.Obj(propertyPairs.ToArray())),
                 ("required", JNode.Arr(required.ToArray()))
-            );
-
-            return JNode.Obj(
-                ("name", JNode.Str(method.Name)),
-                ("description", JNode.Str(desc)),
-                ("inputSchema", inputSchema)
             );
         }
 
@@ -387,7 +429,7 @@ namespace AjisaiFlow.UnityAgent.Editor.MCP
                     case "integer":
                     case "number":
                         if (double.TryParse(
-                                p.DefaultValue.ToString(),
+                                System.Convert.ToString(p.DefaultValue, System.Globalization.CultureInfo.InvariantCulture),
                                 System.Globalization.NumberStyles.Float,
                                 System.Globalization.CultureInfo.InvariantCulture,
                                 out double dv))

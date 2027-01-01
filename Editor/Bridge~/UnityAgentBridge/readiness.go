@@ -2,8 +2,10 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
+	"math"
 	"net"
 	"net/http"
 	"sort"
@@ -15,6 +17,7 @@ import (
 const (
 	unityConnectionStatusTool = "GetUnityConnectionStatus"
 	unityStatusMaxAge         = 3 * time.Second
+	maxUnityStatusWaitSeconds = 50
 )
 
 // A unity_status frame reports what the editor knows independently of the tool queue.
@@ -54,6 +57,10 @@ func (b *Bridge) noteUnityStatus(conn net.Conn, status editorStatus) {
 func (b *Bridge) currentUnityConnectionStatus() unityConnectionStatus {
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	// A pending status wait is local and must also finish while the HTTP server drains.
+	if b.ownerExited {
+		return unityConnectionStatus{BridgeAlive: true, Readiness: "disconnected", DisconnectReason: "editor_quit"}
+	}
 	status := unityConnectionStatus{BridgeAlive: true, UnityConnected: b.unityConn != nil}
 	if !status.UnityConnected {
 		status.DisconnectReason = b.unityDisconnectReason
@@ -91,8 +98,32 @@ func (b *Bridge) currentUnityConnectionStatus() unityConnectionStatus {
 	return status
 }
 
-func (b *Bridge) writeUnityConnectionStatus(w http.ResponseWriter, id json.RawMessage) {
-	status, err := json.Marshal(b.currentUnityConnectionStatus())
+// Sample only the Bridge's cached report. A domain reload can replace the connection
+// while we wait, and serving this probe must never involve Unity's tool queue.
+func (b *Bridge) waitForUnityConnectionStatus(ctx context.Context, wait time.Duration) unityConnectionStatus {
+	if wait <= 0 {
+		return b.currentUnityConnectionStatus()
+	}
+	ctx, cancel := context.WithTimeout(ctx, wait)
+	defer cancel()
+	tick := time.NewTicker(250 * time.Millisecond)
+	defer tick.Stop()
+	for {
+		status := b.currentUnityConnectionStatus()
+		switch status.Readiness {
+		case "ready", "dialog_wait", "disconnected":
+			return status
+		}
+		select {
+		case <-ctx.Done():
+			return b.currentUnityConnectionStatus()
+		case <-tick.C:
+		}
+	}
+}
+
+func (b *Bridge) writeUnityConnectionStatus(w http.ResponseWriter, id json.RawMessage, ctx context.Context, wait time.Duration) {
+	status, err := json.Marshal(b.waitForUnityConnectionStatus(ctx, wait))
 	if err != nil {
 		writeJSONRPCError(w, id, -32603, "Could not encode Unity connection status", err.Error())
 		return
@@ -100,21 +131,31 @@ func (b *Bridge) writeUnityConnectionStatus(w http.ResponseWriter, id json.RawMe
 	writeToolCallResult(w, id, callResult{OK: true, Text: string(status)}, unityConnectionStatusTool)
 }
 
-// noArgumentsError rejects arguments passed to a Bridge-local tool that takes none, with the
-// same message shape Unity uses for unknown arguments (#35). Empty or null arguments are fine.
-// Keys are sorted, cut at 96 runes, and at most five are listed so the message stays bounded.
-func noArgumentsError(tool string, raw json.RawMessage) string {
+func unityStatusWait(raw json.RawMessage) (time.Duration, string) {
 	raw = bytes.TrimSpace(raw)
 	if len(raw) == 0 || bytes.Equal(raw, []byte("null")) {
-		return ""
+		return 0, ""
 	}
 	var fields map[string]json.RawMessage
 	if raw[0] != '{' || json.Unmarshal(raw, &fields) != nil {
-		return tool + " arguments must be an object."
+		return 0, unityConnectionStatusTool + " arguments must be an object."
 	}
-	if len(fields) == 0 {
-		return ""
+	var seconds float64
+	if value, ok := fields["waitSeconds"]; ok {
+		if json.Unmarshal(value, &seconds) != nil || bytes.Equal(value, []byte("null")) ||
+			seconds != math.Trunc(seconds) || seconds < 0 || seconds > maxUnityStatusWaitSeconds {
+			return 0, fmt.Sprintf("waitSeconds must be an integer between 0 and %d.", maxUnityStatusWaitSeconds)
+		}
+		delete(fields, "waitSeconds")
 	}
+	if len(fields) != 0 {
+		return 0, unknownStatusArguments(fields)
+	}
+	return time.Duration(seconds) * time.Second, ""
+}
+
+// Match Unity's unknown-argument errors (#35). Sort, cut at 96 runes and list at most five.
+func unknownStatusArguments(fields map[string]json.RawMessage) string {
 	keys := make([]string, 0, len(fields))
 	for key := range fields {
 		keys = append(keys, key)
@@ -139,5 +180,5 @@ func noArgumentsError(tool string, raw json.RawMessage) string {
 	if len(keys) > 1 {
 		noun = "unknown arguments"
 	}
-	return fmt.Sprintf("%s received %s %s. This tool takes no arguments.", tool, noun, list)
+	return fmt.Sprintf("%s received %s %s. Accepted: waitSeconds.", unityConnectionStatusTool, noun, list)
 }

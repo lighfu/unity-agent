@@ -92,6 +92,12 @@ In Unity:
 `GetUnityConnectionStatus` with empty arguments to check the Editor independently. The tool
 responds during a disconnect and returns a JSON object in the result's text content.
 
+To wait during compilation or a reconnect, pass `{"waitSeconds":30}`. The accepted range is
+0 to 50 whole seconds. The default is 0 for an immediate reply. The Bridge reads its local status
+until Unity reports `ready`, a `dialog_wait` needs attention, or an explicit shutdown results in
+`disconnected`. The deadline returns the latest status. Always check `readiness` before continuing.
+Waiting does not enqueue a Unity tool or hold an Editor reservation.
+
 | `readiness` | When it appears |
 | --- | --- |
 | `ready` | Unity recently reported that its main thread can process tools |
@@ -179,6 +185,22 @@ writes a JSON failure report to stderr and exits with a nonzero status.
 For example, an unknown tool name or invalid argument is a JSON-RPC error. A tool that accepts
 the request and reports a missing scene target is an execution error. This distinction lets a
 client decide which input to correct and whether it needs to verify the previous operation.
+
+## Recover a script operation after a reload
+
+If the Bridge reports `-32003` during a reload, wait for the same Editor to reconnect. Use the original
+`error.data.callId` in the corresponding `ExecuteUnityTool` request. For an interrupted
+`ApplyScriptChanges` call, check the compilation verdict with
+`{"name":"ApplyScriptChanges","arguments":{"resumeId":"<callId>"}}`. For a
+`RunEditorScriptAsync` call, check the job with
+`{"name":"GetJobResult","arguments":{"jobId":"<callId>"}}`.
+
+If the client timed out before receiving an ID, use
+`{"name":"GetToolCallResult","arguments":{}}` to find recent calls and their associated IDs.
+The call history keeps 64 recent entries. Script imports retain the eight most recent runs,
+and script jobs have their own retention limits. An operation interrupted before it started
+may have no receipt. An unknown ID never selects a newer run. Verify what happened before
+repeating any operation. An Editor restart clears these records.
 
 ## Verify what the Editor loaded
 

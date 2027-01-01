@@ -79,6 +79,12 @@ Modular Avatar · NDMF · VRCFury · Avatar Optimizer (AAO) · lilToon · FaceEm
 
 繰り返す作業は UnityAgent SDK で独自の MCP ツールとして登録できます。 [シーン検査ツールの登録例](docs/project-tools.md)
 
+### MCP でツールを探す・処理の続きを確認する
+
+- `SearchUnityTool` に `{"query":"GetConsoleLogs InspectGameObject","format":"json","limit":2}` を渡すと、候補ごとにリスク、必須引数、型、既定値が返ります。次の候補は同じ条件で `offset` に `page.nextOffset` を指定して取得できます。
+- Bridge モードでコンパイル中や再接続中なら、`GetUnityConnectionStatus` に `{"waitSeconds":30}` を渡すと最長30秒待てます。期限が来てもその時点の状態が返るので、次の操作の前に `readiness` が `ready` か確認します。ダイアログが出た場合は `dialog_wait` がすぐに返ります。
+- ドメインリロードで応答が切れたら、同じエディターに再接続し、元の `callId` を使って結果を確認します。`ApplyScriptChanges` では `resumeId` に、`RunEditorScriptAsync` の結果を読むときは `GetJobResult` の `jobId` に指定します。ID が分からない場合は `ExecuteUnityTool` に `{"name":"GetToolCallResult","arguments":{}}` を渡すと直近の呼び出しを確認できます。履歴が消えている場合は、再実行する前にプロジェクトの状態を確認してください。
+
 ### VRChat で非公開アバターを使った複数人テスト
 
 1. SDK にログインし、UnityAgent > MCP Settings で「VRChatアバターの非公開アップロードを許可」をオンにします。初期値はオフです。リスク上限は Caution で使えます。従来の `UploadVRChatAvatar` による非公開アップロードにもこの許可が必要です。

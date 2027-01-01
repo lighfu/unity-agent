@@ -24,6 +24,7 @@ internal static class Program
                 && seedError.Contains("initialized"), "reader allowed before gate seed");
             ListenerThreadTools.RefreshReaderGateOnMainThread();
             Invocation(); Validation(); MutationBinding(); AsyncImagesErrors(); ErrorPageAuthenticity(); ReaderGate(); RiskLimitMessages(); ClientWaitClamp(); FastRoutes(); TargetAliases(); SearchAndSchemas(); HttpRoutes(); OAuthRoutes(); BridgeRoutes(); CallLedger();
+            ApplyResumeAfterReload(); SearchWithParameters();
             Console.WriteLine("Tool result paging integration tests passed: " + _checks + " checks.");
             return 0;
         }
@@ -549,6 +550,93 @@ internal static class Program
         Assert(Invoke("SearchUnityTool", JNode.Obj(("query", JNode.Str("a")), ("Query", JNode.Str("b")))).ErrorCode == -32602, "SearchUnityTool accepted two spellings");
         var mixedDescribe = Invoke("DescribeUnityTool", JNode.Obj(("Name", JNode.Str("GetPagingFixture"))));
         Assert(mixedDescribe.Error == null && mixedDescribe.ResultText.Contains("GetPagingFixture"), "DescribeUnityTool case variant was not read");
+    }
+    static void ApplyResumeAfterReload()
+    {
+        ToolCallLedger.ResetForTests();
+        PendingCall Start(string id, string runId)
+        {
+            var call = new PendingCall("ExecuteUnityTool", Envelope("ApplyScriptChanges", JNode.Obj(("resumeId", JNode.Str(runId)))));
+            call.AttachRecord(ToolCallLedger.Register(id, "ApplyScriptChanges", "bridge", 0));
+            Assert(call.TryBeginExecution(), "script run didn't start");
+            Invoker.Invoke(call);
+            return call;
+        }
+        var first = Start("c1-1", "apply-11111111");
+        var second = Start("c1-2", "apply-22222222");
+        UnityEditor.EditorApplication.Tick();
+        Assert(Invoker.CurrentCall == null, "call leaked across a yield");
+        Assert(ToolCallLedger.Lookup("c1-1", 0).Text.Contains("resumeId: apply-11111111"), "missing running receipt");
+        var job = new PendingCall("RunEditorScriptAsync", JNode.Obj());
+        job.AttachRecord(ToolCallLedger.Register("c1-3", "RunEditorScriptAsync", "inproc", 0));
+        Assert(job.TryBeginExecution(), "job did not start");
+        Invoker.Invoke(job);
+        Assert(Invoker.CurrentCall == null && job.ResultText == "jobId: job-33333333", "synchronous call lost its receipt or leaked");
+        string snapshot = ToolCallLedger.ExportForReload();
+        Pump(() => first.Wait(0) && second.Wait(0), true);
+        Assert(first.ResultText == "c1-1" && second.ResultText == "c1-2", "interleaved calls got the wrong record");
+        ToolCallLedger.ResetForTests();
+        ToolCallLedger.ImportAfterReload(snapshot);
+        string Resolve(string id) => ToolCallLedger.ResolveReceiptId("ApplyScriptChanges", id);
+        Assert(Resolve("c1-1") == "apply-11111111" && Resolve("c1-2") == "apply-22222222"
+            && Resolve("missing") == "missing" && Resolve("apply-11111111") == "apply-11111111", "resume id resolved to a different run");
+        Assert(Resolve("c1-3") == "c1-3" && ToolCallLedger.ResolveReceiptId("RunEditorScriptAsync", "c1-3") == "job-33333333",
+            "a job and an import shared a receipt");
+        Assert(ToolCallLedger.Lookup("c1-3", 0).Text.Contains("GetJobResult', arguments:{jobId:'job-33333333'}"), "unrecoverable job after reload");
+        var lost = ToolCallLedger.Lookup("c1-1", 0).Text;
+        Assert(StateOf(lost) == "lost_on_reload" && lost.Contains("resumeId:'apply-11111111'") && !lost.Contains("partially applied"), lost);
+        Assert(ToolCallLedger.Lookup("", 0).Text.Contains("resumeId: apply-22222222"), "missing resumeId in call list");
+        ToolCallLedger.ResetForTests();
+    }
+    static void SearchWithParameters()
+    {
+        var schema = Handlers.HandleToolsList(JNode.Obj())["tools"].AsArray.Single(t => t["name"].AsString == "SearchUnityTool");
+        Assert(schema["inputSchema"]["properties"]["format"]["default"].AsString == "text", "search format missing");
+        var args = JNode.Obj(("query", JNode.Str("GetConsoleLogs InspectGameObject")), ("format", JNode.Str("json")));
+        var result = JNode.Parse(Invoke("SearchUnityTool", args).ResultText);
+        Assert(result["page"]["total"].AsInt == 2 && result["tools"].Count == 2, "exact tool search did not return both schemas");
+        var console = result["tools"][0];
+        Assert(console["name"].AsString == "GetConsoleLogs" && console["risk"].AsString == "Safe"
+            && console["inputSchema"]["properties"]["severity"]["default"].AsString == "all"
+            && console["inputSchema"]["properties"]["maxEntries"]["default"].AsInt == 50, "missing parameter defaults");
+        Assert(result["tools"][1]["inputSchema"]["required"][0].AsString == "gameObjectName", "missing required parameter");
+        args.AsObject["limit"] = JNode.Num(1);
+        var firstPage = JNode.Parse(Invoke("SearchUnityTool", args).ResultText);
+        args.AsObject["offset"] = firstPage["page"]["nextOffset"];
+        var finalPage = JNode.Parse(Invoke("SearchUnityTool", args).ResultText);
+        Assert(firstPage["tools"].Count == 1 && firstPage["page"]["hasMore"].AsBool && finalPage["tools"].Count == 1
+            && finalPage["tools"][0]["name"].AsString == "InspectGameObject" && finalPage["page"]["nextOffset"].IsNull,
+            "JSON search skipped or repeated a result");
+        AgentSettings.MCPServerExposeRisk = ToolRisk.Safe;
+        try
+        {
+            var filtered = JNode.Parse(Handlers.ImplSearchTool("RunEditorScriptAsync", 1, json: true));
+            Assert(filtered["tools"].Count == 0 && filtered["page"]["total"].AsInt == 0, "restricted tool leaked to JSON search");
+            Assert(!Invoke("RunEditorScripAsync").Error.Contains("RunEditorScriptAsync"), "restricted tool suggested");
+        }
+        finally { AgentSettings.MCPServerExposeRisk = ToolRisk.Dangerous; }
+        Assert(Invoke("RunEditorScripAsync").Error.Contains("RunEditorScriptAsync"), "typo suggestion missing");
+        var one = JNode.Obj(("query", JNode.Str("GetComponents")), ("format", JNode.Str("json")), ("limit", JNode.Num(1)));
+        Assert(JNode.Parse(Invoke("ExecuteUnityTool", Envelope("SearchUnityTool", one)).ResultText)["tools"][0]["name"].AsString
+            == "InspectGameObject", "component discovery failed");
+        Assert(Invoke("ExecuteUnityTool", Envelope("GetComponents")).Error.Contains("InspectGameObject"), "unknown tool hint not visible");
+        AgentSettings.DisabledTool = "InspectGameObject";
+        try
+        {
+            Assert(JNode.Parse(Invoke("SearchUnityTool", one).ResultText)["tools"].Count == 0, "disabled tool leaked to search");
+            Assert(!Invoke("GetComponents").Error.Contains("InspectGameObject"), "disabled tool suggested");
+        }
+        finally { AgentSettings.DisabledTool = null; }
+        var logArgs = JNode.Obj(("logType", JNode.Str("error")));
+        Assert(Invoke("ExecuteUnityTool", Envelope("GetConsoleLogs", logArgs)).ResultText == "error", "logType was not read as severity");
+        logArgs.AsObject.Add("severity", JNode.Str("warning"));
+        Assert(Invoke("GetConsoleLogs", logArgs).ErrorCode == -32602, "ambiguous log filter accepted");
+        Assert(Handlers.ImplDescribeTool("getconsolelogs").Contains("also accepted: logType"), "missing console alias");
+        args.AsObject["format"] = JNode.Str("yaml");
+        Assert(Invoke("SearchUnityTool", args).ErrorCode == -32602, "invalid format accepted");
+        args.AsObject["format"] = JNode.Str("json");
+        args.AsObject["Format"] = JNode.Str("text");
+        Assert(Invoke("SearchUnityTool", args).ErrorCode == -32602, "ambiguous format accepted");
     }
     static int Port()
     {

@@ -43,6 +43,10 @@ namespace AjisaiFlow.UnityAgent.Editor.MCP
             internal DateTime? StoppedUtc;
             /// <summary>Set for entries imported after a reload: whether the call had begun executing.</summary>
             internal bool WasStarted;
+            // A script import or job can outlive its MCP call. Keep only the SessionState id.
+            internal string ReceiptId;
+            internal bool IsApply => string.Equals(ToolName, "ApplyScriptChanges", StringComparison.OrdinalIgnoreCase);
+            internal string ReceiptKey => IsApply ? "resumeId" : "jobId";
 
             // Result payload (cleared when evicted for size).
             internal string ResultText;
@@ -146,6 +150,25 @@ namespace AjisaiFlow.UnityAgent.Editor.MCP
                 Monitor.PulseAll(_lock);
                 return true;
             }
+        }
+
+        internal static void TrackReceipt(Record record, string tool, string receiptId)
+        {
+            if (record == null || string.IsNullOrEmpty(receiptId)) return;
+            lock (_lock)
+            {
+                if (record.State == CallState.Running && string.Equals(record.ToolName, tool, StringComparison.OrdinalIgnoreCase))
+                    record.ReceiptId ??= receiptId;
+            }
+        }
+
+        // Unknown ids pass through to the tool's normal lookup. Never guess the newest run.
+        internal static string ResolveReceiptId(string tool, string id)
+        {
+            if (string.IsNullOrEmpty(id)) return id;
+            lock (_lock)
+                return _byId.TryGetValue(id, out var record) && string.Equals(record.ToolName, tool, StringComparison.OrdinalIgnoreCase)
+                    ? record.ReceiptId ?? id : id;
         }
 
         /// <summary>
@@ -408,6 +431,18 @@ namespace AjisaiFlow.UnityAgent.Editor.MCP
                 sb.Append('\n');
             }
 
+            if (!string.IsNullOrEmpty(r.ReceiptId))
+            {
+                if (r.State == CallState.LostOnReload || r.PayloadLostOnReload || r.ResultEvicted)
+                {
+                    sb.Append("Check the result with ExecuteUnityTool(name:'").Append(r.IsApply ? "ApplyScriptChanges" : "GetJobResult")
+                      .Append("', arguments:{").Append(r.ReceiptKey).Append(":'").Append(r.ReceiptId)
+                      .Append("'}). Do not restart the operation to retrieve its result.");
+                    return sb.ToString();
+                }
+                if (!IsFinal(r.State)) sb.Append(r.ReceiptKey).Append(": ").Append(r.ReceiptId).Append('\n');
+            }
+
             switch (r.State)
             {
                 case CallState.Queued:
@@ -471,6 +506,7 @@ namespace AjisaiFlow.UnityAgent.Editor.MCP
                 sb.Append('\n').Append(r.CallId).Append("  ").Append(r.ToolName).Append("  ").Append(StateName(r))
                   .Append("  elapsed ").Append(Math.Max(0, seconds).ToString("0.0", CultureInfo.InvariantCulture)).Append('s');
                 if (r.Stop != StopReason.None) sb.Append("  [caller stopped waiting: ").Append(StopName(r.Stop)).Append(']');
+                if (!string.IsNullOrEmpty(r.ReceiptId)) sb.Append("  ").Append(r.ReceiptKey).Append(": ").Append(r.ReceiptId);
             }
             if (_evictedCount > 0)
                 sb.Append('\n').Append(_evictedCount).Append(" older call(s) were evicted from the ledger.");
@@ -577,6 +613,7 @@ namespace AjisaiFlow.UnityAgent.Editor.MCP
                     if (r.StartedUtc.HasValue) fields.Add(("started", JNode.Str(Iso(r.StartedUtc.Value))));
                     if (r.FinishedUtc.HasValue) fields.Add(("finished", JNode.Str(Iso(r.FinishedUtc.Value))));
                     if (r.StoppedUtc.HasValue) fields.Add(("stopped", JNode.Str(Iso(r.StoppedUtc.Value))));
+                    if (!string.IsNullOrEmpty(r.ReceiptId)) fields.Add(("receiptId", JNode.Str(r.ReceiptId)));
                     items.Add(JNode.Obj(fields.ToArray()));
                 }
                 return JNode.Arr(items.ToArray()).ToJson();
@@ -618,6 +655,7 @@ namespace AjisaiFlow.UnityAgent.Editor.MCP
                             StoppedUtc = ParseIso(item["stopped"].AsString),
                             Stop = stop,
                             WasStarted = item["wasStarted"].AsBool || state == CallState.Running,
+                            ReceiptId = item["receiptId"].AsString,
                         };
                         if (IsFinal(state))
                         {
