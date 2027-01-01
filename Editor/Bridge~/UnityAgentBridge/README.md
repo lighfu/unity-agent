@@ -311,11 +311,13 @@ Each direction is line-delimited JSON. One object per line.
   retries from 1 s with exponential backoff capped at 30 s, re-checking the lockfile and respawning
   the binary before each attempt. It never gives up permanently; recovery no longer needs a domain
   reload or a manual settings toggle.
-- **Unity exit**: Bridge checks the owning Unity process every second and exits when it is gone,
-  including crashes and forced termination. MCP polling, in-flight requests, and `--idle-quit 0`
-  do not delay this exit. A normal quit sends `shutdown` with `editor_quit`; the owner PID remains
-  tracked until the editor process actually exits. Calls running when that notice arrives fail
-  with `-32003` (`Unity editor quit while this call was running`). Before exiting, the bridge
+- **Unity exit**: A normal quit sends `shutdown` with `editor_quit`. The bridge answers calls
+  already sent to that Editor with `-32003` (`Unity editor quit while this call was running`),
+  then starts shutting down on the next one-second check. Unity can wait for child processes
+  during cleanup, so the bridge does not wait for the Editor process to exit. A replacement
+  connection accepted before shutdown cancels the previous connection's quit notice.
+  If Unity crashes or is forcibly terminated, the same check detects the process exit.
+  MCP polling, in-flight requests and `--idle-quit 0` cannot prevent shutdown. The bridge
   answers every call still waiting with `-32003` and gives MCP handlers up to 2 s to write those
   answers, so clients see a JSON-RPC error rather than a connection reset. On Windows the bridge
   keeps a handle to the owner process, which stops the OS from reusing its PID for another

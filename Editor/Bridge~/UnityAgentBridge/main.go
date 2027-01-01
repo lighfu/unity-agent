@@ -149,7 +149,8 @@ type Bridge struct {
 	lastActivity   time.Time               // last Unity message OR MCP HTTP request; drives the idle quit
 	ownerUnityPID  int                     // authenticated editor process; survives its TCP disconnect during reload
 	exitUnityPID   int                     // last owning editor; still monitored after MCP is disabled
-	ownerExited    bool                    // set once the owner is gone; new calls are refused while draining
+	editorQuitDone chan struct{}           // closed after the current editor's explicit quit has answered dispatched calls
+	ownerExited    bool                    // exit committed; new calls and connections are refused while draining
 	httpServer     *http.Server            // drained on owner exit so callers get an error, not a reset
 	lease          *unityLease
 
@@ -274,9 +275,12 @@ func (b *Bridge) startUnityTCPServer(addr string) error {
 	return nil
 }
 
-func (b *Bridge) swapUnityConn(newConn net.Conn, unityPID int) {
+func (b *Bridge) swapUnityConn(newConn net.Conn, unityPID int) bool {
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	if b.ownerExited {
+		return false
+	}
 	if lease := b.lease; lease != nil && unityPID > 0 {
 		if lease.editorPID > 0 && lease.editorPID != unityPID {
 			b.drainLeaseLocked(lease, "A different Unity Editor connected before this call was dispatched.")
@@ -293,12 +297,14 @@ func (b *Bridge) swapUnityConn(newConn net.Conn, unityPID int) {
 	b.unityStatus = editorStatus{}
 	b.unityStatusAt = time.Time{}
 	b.unityDisconnectReason = ""
+	b.editorQuitDone = nil
 	// Only an authenticated hello reaches this method. Keep the owner after TCP disconnect:
 	// Unity can spend much longer than idleQuitGrace reloading or wait for focus to reconnect.
 	// A legacy hello without a PID keeps the original connection-based idle behavior.
 	b.ownerUnityPID = unityPID
 	b.exitUnityPID = unityPID
 	b.lastActivity = time.Now()
+	return true
 }
 
 // releaseUnityOwner allows the idle fallback when MCP is disabled or switched to InProc.
@@ -331,6 +337,12 @@ func (b *Bridge) handleUnityConn(conn net.Conn) {
 			b.unityStatus = editorStatus{}
 			b.unityStatusAt = time.Time{}
 			b.unityDisconnectReason = shutdownReason
+			if shutdownReason == "editor_quit" {
+				// Signal only after failInterruptedCalls has delivered the specific quit errors.
+				// A replacement hello clears this channel without observing the old quit.
+				b.editorQuitDone = make(chan struct{})
+				defer close(b.editorQuitDone)
+			}
 			if b.unityDisconnectReason == "" {
 				b.unityDisconnectReason = "transport_closed"
 			}
@@ -407,7 +419,9 @@ func (b *Bridge) handleUnityConn(conn net.Conn) {
 				log.Printf("[bridge] failed to clear hello deadline: %v", err)
 				return
 			}
-			b.swapUnityConn(conn, msg.UnityPID)
+			if !b.swapUnityConn(conn, msg.UnityPID) {
+				return
+			}
 			authed = true
 			log.Printf("[bridge] unity authed (version=%s ownerPid=%d)", msg.Version, msg.UnityPID)
 			b.flushQueuedCalls()
@@ -433,7 +447,10 @@ func (b *Bridge) handleUnityConn(conn net.Conn) {
 			// Connection will close shortly — the deferred cleanup fails the in-flight
 			// calls and uses this reason to tell a planned reload from a lost connection.
 			shutdownReason = msg.Reason
-			if msg.Reason != "domain_reload" && msg.Reason != "editor_quit" {
+			if msg.Reason == "editor_quit" {
+				return
+			}
+			if msg.Reason != "domain_reload" {
 				b.releaseUnityOwner(conn)
 			}
 		default:
@@ -714,7 +731,7 @@ func (b *Bridge) failInterruptedCalls(conn net.Conn, reason string) {
 			res.Error = "Unity editor quit while this call was running"
 			res.Data = fmt.Sprintf("Tool '%s' was interrupted after %s because the Unity editor is "+
 				"quitting. The call was NOT re-sent, and it may or may not have taken effect. "+
-				"The bridge exits once the editor process ends.", target, age)
+				"The bridge is closing.", target, age)
 			res.Suggestion = "Restart Unity and check whether the operation completed before retrying."
 		case "domain_reload":
 			res.Error = "Unity reloaded the app domain while this call was running"
@@ -895,19 +912,30 @@ func (b *Bridge) drainAfterOwnerExit(timeout time.Duration) {
 	}
 }
 
-// shouldQuitWhenOwnerExited stops the bridge as soon as its editor exits, even if MCP
-// clients keep polling or waiting for queued calls. A TCP disconnect alone may be a reload.
+// Commit to shutdown after an explicit editor quit or process exit. Unity can wait
+// for its child process during cleanup, so an explicit quit must not wait for PID death.
+// A TCP disconnect alone may be a reload.
 func (b *Bridge) shouldQuitWhenOwnerExited(isAlive func(int) bool) bool {
 	b.mu.Lock()
-	ownerPID := b.exitUnityPID
+	ownerPID, quitDone := b.exitUnityPID, b.editorQuitDone
 	b.mu.Unlock()
-	if ownerPID <= 0 || isAlive(ownerPID) {
+	if quitDone != nil {
+		select {
+		case <-quitDone:
+		default:
+			return false
+		}
+	} else if ownerPID <= 0 || isAlive(ownerPID) {
 		return false
 	}
-	// The owner may have been replaced while the OS query ran.
+	// Revalidate before draining, including a replacement with the same PID.
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	return b.exitUnityPID == ownerPID
+	if b.exitUnityPID != ownerPID || b.editorQuitDone != quitDone {
+		return false
+	}
+	b.ownerExited = true
+	return true
 }
 
 // shouldQuitWhenIdle preserves the HTTP endpoint while its owning editor is still running,
@@ -1750,7 +1778,7 @@ func main() {
 		defer ticker.Stop()
 		for range ticker.C {
 			if b.shouldQuitWhenOwnerExited(processAlive) {
-				log.Printf("[bridge] owning Unity process exited — exiting")
+				log.Printf("[bridge] owning Unity editor quit or exited — exiting")
 				b.drainAfterOwnerExit(ownerExitDrainTimeout)
 				os.Exit(0)
 			}

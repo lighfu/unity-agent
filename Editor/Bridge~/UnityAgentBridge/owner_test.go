@@ -91,7 +91,7 @@ func TestOwnerExitRechecksOwnerDuringProbe(t *testing.T) {
 	}
 }
 
-func TestShutdownKeepsLifetimeOwnerUntilProcessExit(t *testing.T) {
+func TestShutdownKeepsLifetimeOwnerForExitMonitoring(t *testing.T) {
 	for _, test := range []struct {
 		reason    string
 		wantOwner int
@@ -109,6 +109,9 @@ func TestShutdownKeepsLifetimeOwnerUntilProcessExit(t *testing.T) {
 			}
 			_ = unity.Close()
 			waitForUnityOwner(t, bridge, test.wantOwner, false)
+			if test.reason == "editor_quit" {
+				waitForEditorQuitCleanup(t, bridge)
+			}
 			if !bridge.shouldQuitWhenOwnerExited(func(pid int) bool {
 				if pid != os.Getpid() {
 					t.Fatalf("lifetime PID=%d, want %d", pid, os.Getpid())
@@ -118,6 +121,51 @@ func TestShutdownKeepsLifetimeOwnerUntilProcessExit(t *testing.T) {
 				t.Fatal("shutdown discarded the owner needed to detect its process exit")
 			}
 		})
+	}
+}
+
+func waitForEditorQuitCleanup(t *testing.T, bridge *Bridge) {
+	t.Helper()
+	bridge.mu.Lock()
+	done := bridge.editorQuitDone
+	bridge.mu.Unlock()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("quit did not finish answering the editor's calls")
+	}
+}
+
+func TestEditorQuitWaitsForCleanupBeforeDraining(t *testing.T) {
+	bridge := newBridge("secret")
+	bridge.exitUnityPID = os.Getpid()
+	bridge.editorQuitDone = make(chan struct{})
+	if bridge.shouldQuitWhenOwnerExited(func(int) bool { return false }) {
+		t.Fatal("PID check raced ahead of the editor quit replies")
+	}
+	close(bridge.editorQuitDone)
+	if !bridge.shouldQuitWhenOwnerExited(processAlive) {
+		t.Fatal("explicit quit still waited for the owner's PID to exit")
+	}
+	local, remote := net.Pipe()
+	defer local.Close()
+	defer remote.Close()
+	if bridge.swapUnityConn(local, os.Getpid()) {
+		t.Fatal("accepted a new owner while draining")
+	}
+}
+
+func TestReplacementConnectionClearsPriorEditorQuit(t *testing.T) {
+	bridge := newBridge("secret")
+	hello := wireMsg{Type: "hello", Version: "test", Token: "secret", UnityPID: os.Getpid()}
+	unity, _ := startFakeUnityWithHello(t, bridge, hello)
+	writeUnityFrame(t, unity, wireMsg{Type: "shutdown", Reason: "editor_quit"})
+	waitForUnityOwner(t, bridge, os.Getpid(), false)
+	waitForEditorQuitCleanup(t, bridge)
+	_, _ = startFakeUnityWithHello(t, bridge, hello)
+	waitForUnityOwner(t, bridge, os.Getpid(), true)
+	if bridge.shouldQuitWhenOwnerExited(processAlive) {
+		t.Fatal("a previous connection's quit stopped the replacement")
 	}
 }
 
@@ -225,11 +273,36 @@ func TestBridgeExitsAfterStartupOwnerDiesWithActiveMCP(t *testing.T) {
 	}
 }
 
+func TestBridgeExitsAfterExplicitQuitWithLiveOwner(t *testing.T) {
+	// Reproduce Unity waiting for the child process at shutdown. Do not close
+	// the owner's socket or exit the owning process until the bridge exits.
+	bridge := startBridgeProcess(t, os.Getpid())
+	unity, err := net.DialTimeout("tcp", bridge.internalAddr, 2*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unity.Close()
+	writeUnityFrame(t, unity, wireMsg{Type: "hello", Version: "test", Token: "secret", UnityPID: os.Getpid()})
+	if ack := readUnityFrame(t, unity, bufio.NewReader(unity)); !ack.OK {
+		t.Fatalf("hello rejected: %+v", ack)
+	}
+	writeUnityFrame(t, unity, wireMsg{Type: "shutdown", Reason: "editor_quit"})
+	select {
+	case <-bridge.exited:
+		if bridge.exitErr != nil {
+			t.Fatalf("bridge exit: %v", bridge.exitErr)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("bridge is waiting for Unity to exit while Unity waits for the bridge")
+	}
+}
+
 type bridgeProcess struct {
-	publicAddr string
-	exited     chan struct{}
-	exitErr    error         // valid once exited is closed
-	queued     chan struct{} // closed when the bridge logs that it queued a call
+	publicAddr   string
+	internalAddr string
+	exited       chan struct{}
+	exitErr      error         // valid once exited is closed
+	queued       chan struct{} // closed when the bridge logs that it queued a call
 }
 
 // startBridgeProcess runs main() in a child test process with idle quit disabled. Ports
@@ -260,7 +333,7 @@ func tryStartBridgeProcess(t *testing.T, ownerPID int) (*bridgeProcess, error) {
 		_ = public.Close()
 		t.Fatal(err)
 	}
-	publicAddr := public.Addr().String()
+	publicAddr, internalAddr := public.Addr().String(), internal.Addr().String()
 	command := exec.Command(os.Args[0], "-test.run=^TestOwnerExitProcessHelper$", "--",
 		"--token=secret", "--idle-quit=0",
 		fmt.Sprintf("--public-port=%d", public.Addr().(*net.TCPAddr).Port),
@@ -277,7 +350,7 @@ func tryStartBridgeProcess(t *testing.T, ownerPID int) (*bridgeProcess, error) {
 	if err := command.Start(); err != nil {
 		t.Fatalf("start bridge: %v", err)
 	}
-	bridge := &bridgeProcess{publicAddr: publicAddr, exited: make(chan struct{}), queued: make(chan struct{})}
+	bridge := &bridgeProcess{publicAddr: publicAddr, internalAddr: internalAddr, exited: make(chan struct{}), queued: make(chan struct{})}
 	go func() { bridge.exitErr = command.Wait(); close(bridge.exited) }()
 	t.Cleanup(func() { _ = command.Process.Kill(); <-bridge.exited })
 	go func() {

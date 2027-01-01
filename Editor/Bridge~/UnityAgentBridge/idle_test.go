@@ -141,13 +141,15 @@ func TestShutdownKeepsUnityOwnerUntilReloadOrEditorExit(t *testing.T) {
 			if _, err := unity.Write([]byte(`{"type":"shutdown","reason":"` + test.reason + `"}` + "\n")); err != nil {
 				t.Fatalf("write shutdown: %v", err)
 			}
-			waitForUnityOwner(t, bridge, test.wantOwner, true)
+			if test.reason != "editor_quit" {
+				waitForUnityOwner(t, bridge, test.wantOwner, true)
+			}
 			_ = unity.Close()
 			waitForUnityOwner(t, bridge, test.wantOwner, false)
 			bridge.mu.Lock()
 			bridge.lastActivity = time.Now().Add(-30 * time.Minute)
 			bridge.mu.Unlock()
-			// Reload and editor quit keep the endpoint until the owner actually exits.
+			// Explicit quit uses the owner shutdown path, independent of idle timeout.
 			wantQuit := test.wantOwner == 0
 			if quit := bridge.shouldQuitWhenIdle(time.Now(), defaultIdleQuitGrace, processAlive); quit != wantQuit {
 				t.Fatalf("quit=%v after shutdown reason %q, want %v", quit, test.reason, wantQuit)
