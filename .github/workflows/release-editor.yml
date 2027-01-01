@@ -25,9 +25,11 @@ jobs:
           esac
 
       - name: Verify package.json version matches tag
+        env:
+          TAG_VERSION: ${{ steps.version.outputs.version }}
         run: |
+          [[ "$TAG_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9.-]+)?$ ]] || { echo '::error::Invalid tag version'; exit 1; }
           PKG_VERSION=$(jq -r .version package.json)
-          TAG_VERSION=${{ steps.version.outputs.version }}
           if [ "$PKG_VERSION" != "$TAG_VERSION" ]; then
             echo "::error::Version mismatch: package.json=$PKG_VERSION tag=$TAG_VERSION"
             exit 1
@@ -80,17 +82,21 @@ jobs:
 
           ls -la "$OUT"/*/UnityAgentBridge*
 
-      - name: Create release zip
-        run: |
-          # Drop Go source from the package zip — end users only need the prebuilt binaries.
-          # Unity already ignores Bridge~ (tilde suffix), but keeping it out keeps the zip lean.
-          rm -rf Editor/Bridge~
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
 
-          zip -r "com.ajisaiflow.unityagent-${{ steps.version.outputs.version }}.zip" . \
-            -x ".git/*" ".github/*" "README.md" "CHANGELOG.md" ".gitignore" \
-            -x "SDK/*" "SDK.meta" \
-            -x "Tests~/*" "BrowserExtension~/*" \
-            -x "docs/*" "docs.meta"
+      - name: Install source parser
+        run: python -m pip install tree-sitter==0.25.2 tree-sitter-c-sharp==0.23.1
+
+      - name: Create and verify allowlisted release zip
+        env:
+          PACKAGE_VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          set -euo pipefail
+          archive="com.ajisaiflow.unityagent-${PACKAGE_VERSION}.zip"
+          python .github/scripts/package-release.py . .github/unityagent.txt "$archive"
+          unzip -tq "$archive"
 
       - name: Verify packaged package.json
         run: python3 .github/scripts/verify-package-json.py "com.ajisaiflow.unityagent-${{ steps.version.outputs.version }}.zip"
@@ -111,7 +117,8 @@ jobs:
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          files: "com.ajisaiflow.unityagent-*.zip"
+          files: "com.ajisaiflow.unityagent-${{ steps.version.outputs.version }}.zip"
+          overwrite_files: false
           fail_on_unmatched_files: true
           prerelease: ${{ steps.version.outputs.prerelease == 'true' }}
           make_latest: ${{ steps.version.outputs.prerelease == 'true' && 'false' || '' }}
