@@ -6,13 +6,22 @@
 
 ## [Unreleased]
 
+## [0.20.0-alpha.1] - 2027-01-02
+
+UnityAgent Editor の先行版です。MCP クライアントからツールの引数をまとめて調べたり、Unity の再読み込みで途切れた処理の結果を確認したりできます。
+
 ### Added
 
+- `SearchUnityTool` に `format="json"` を指定すると、複数の候補のリスク、必須引数、型、既定値をまとめて取得できます。次のページは `page.nextOffset` で取得できます。
+- Bridge モードの `GetUnityConnectionStatus` に `waitSeconds` を追加しました。コンパイルや再接続が終わるまで最長50秒待てます。確認ダイアログが開いた場合はすぐに状態を返します。
+- ドメインリロードで応答が途切れたとき、元の `callId` で結果を確認できます。同じエディターに再接続し、`ApplyScriptChanges` では `resumeId` に、`RunEditorScriptAsync` の結果を読むときは `GetJobResult` の `jobId` に指定してください。
 - 設定画面のバージョン表示の下で、自動の更新確認をオン・オフできるようになりました。初期設定はオンです。オフにしても「更新確認」ボタンは使えます。
 - 利用規約とプライバシーポリシーのページを開くショートカット（`利用規約.url`・`プライバシーポリシー.url`）を、パッケージに入れました。
 
 ### Changed
 
+- ツール名の入力を間違えたときに候補を表示します。たとえば `GetComponents` と入力すると `InspectGameObject` を案内します。
+- `GetConsoleLogs` で `severity` の別名として `logType` を使えます。両方を指定すると引数エラーを返します。
 - Codex CLI のモデルの選択肢を、ChatGPT サインインで選べる現行のモデルに入れ替えました。`gpt-6.3-astra`・`gpt-6.2-sol`・`gpt-6.1-terra`・`gpt-6-luna`・`gpt-6.2-astra`・`gpt-6-astra`・`gpt-6.1-sol` を選べます。既定は従来どおり「CLIデフォルト」で、Codex CLI が選ぶモデルを使います。
 - モデルを指定していないときのコンテキスト上限と推論の強さの選択肢は、`gpt-6.2-sol` を基準にするようにしました。これまでの基準だった `gpt-5.3-codex` は、ChatGPT サインインでは非推奨で、API でも 2027-04-01 に提供が終わります。
 
