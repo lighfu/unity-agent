@@ -64,11 +64,12 @@ namespace AjisaiFlow.UnityAgent.Editor.Tools
         {
             component = null;
             error = null;
-            if (name.StartsWith("instanceId:", StringComparison.OrdinalIgnoreCase) &&
-                int.TryParse(name.Substring("instanceId:".Length), out int id))
+            if (name != null && name.StartsWith(SceneTools.InstanceIdPrefix, StringComparison.OrdinalIgnoreCase))
             {
-                component = EditorUtility.InstanceIDToObject(id) as Component;
+                if (int.TryParse(name.Substring(SceneTools.InstanceIdPrefix.Length), out int id) && id != 0)
+                    component = EditorUtility.InstanceIDToObject(id) as Component;
                 if (component != null && component.gameObject == go) return true;
+                component = null;
                 error = $"Error: '{name}' does not identify a component on {SceneTools.DescribeTarget(go)}.";
                 return false;
             }
@@ -82,7 +83,7 @@ namespace AjisaiFlow.UnityAgent.Editor.Tools
             error = matches.Length == 0
                 ? $"Error: Component '{name}' was not found on {SceneTools.DescribeTarget(go)}."
                 : $"Error: Component '{name}' is ambiguous on {SceneTools.DescribeTarget(go)}. Use one of: " +
-                  string.Join(", ", matches.Select(c => $"instanceId:{c.GetInstanceID()}"));
+                  string.Join(", ", matches.Select(c => SceneTools.InstanceId(c)));
             return false;
         }
 

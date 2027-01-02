@@ -10,7 +10,6 @@ namespace AjisaiFlow.UnityAgent.Editor.Tools
 {
     public static class HierarchyTools
     {
-        private static GameObject FindGO(string name) => SceneTools.FindReadableTarget(name);
         [AgentTool("List all root GameObjects in the active scene with name, active state, child count, and components.")]
         public static string ListRootObjects()
         {
@@ -29,7 +28,7 @@ namespace AjisaiFlow.UnityAgent.Editor.Tools
                     .Select(c => c.GetType().Name);
                 string compList = string.Join(", ", components);
 
-                sb.AppendLine($"- {go.name} | Active: {go.activeSelf} | Children: {go.transform.childCount} | Components: [{compList}]");
+                sb.AppendLine($"- {go.name} | Active: {go.activeSelf} | Children: {go.transform.childCount} | Components: [{compList}] | {SceneTools.InstanceId(go)}");
             }
 
             return sb.ToString().TrimEnd();
@@ -38,8 +37,7 @@ namespace AjisaiFlow.UnityAgent.Editor.Tools
         [AgentTool("List direct children of a GameObject.")]
         public static string ListChildren(string name)
         {
-            var go = FindGO(name);
-            if (go == null) return $"Error: GameObject '{name}' not found. Use FindObjectsByName to search.";
+            if (!SceneTools.TryResolveTarget(name, out var go, out string error)) return error;
 
             int count = go.transform.childCount;
             if (count == 0) return $"'{name}' has no children.";
@@ -55,7 +53,7 @@ namespace AjisaiFlow.UnityAgent.Editor.Tools
                     .Select(c => c.GetType().Name);
                 string compList = string.Join(", ", components);
 
-                sb.AppendLine($"  {i}: {child.name} | Active: {child.gameObject.activeSelf} | Children: {child.childCount} | Components: [{compList}]");
+                sb.AppendLine($"  {i}: {child.name} | Active: {child.gameObject.activeSelf} | Children: {child.childCount} | Components: [{compList}] | {SceneTools.InstanceId(child.gameObject)}");
             }
 
             return sb.ToString().TrimEnd();
@@ -74,8 +72,7 @@ namespace AjisaiFlow.UnityAgent.Editor.Tools
             if (string.IsNullOrEmpty(target))
                 return "Error: GameObject name is required. Pass 'gameObjectName' (or the legacy alias 'name').";
 
-            var go = FindGO(target);
-            if (go == null) return $"Error: GameObject '{target}' not found. Use FindObjectsByName to search.";
+            if (!SceneTools.TryResolveTarget(target, out var go, out string error)) return error;
 
             var sb = new StringBuilder();
             sb.AppendLine($"Hierarchy tree for '{target}' (maxDepth={maxDepth}):");
@@ -93,7 +90,7 @@ namespace AjisaiFlow.UnityAgent.Editor.Tools
                 var entry = pending.Pop();
                 string indent = new string(' ', entry.Depth * 2);
                 string activeMarker = entry.Node.gameObject.activeSelf ? "" : " [Inactive]";
-                sb.AppendLine($"{indent}{entry.Node.name}{activeMarker}");
+                sb.AppendLine($"{indent}{entry.Node.name}{activeMarker} ({SceneTools.InstanceId(entry.Node.gameObject)})");
                 if (entry.Depth >= maxDepth)
                 {
                     if (entry.Node.childCount > 0) sb.AppendLine($"{indent}  ... ({entry.Node.childCount} children hidden)");
@@ -120,7 +117,7 @@ namespace AjisaiFlow.UnityAgent.Editor.Tools
                 {
                     string path = GetFullPath(comp.transform);
                     string active = comp.gameObject.activeInHierarchy ? "Active" : "Inactive";
-                    results.Add($"- {path} ({active})");
+                    results.Add($"- {path} ({active}) | {SceneTools.InstanceId(comp.gameObject)} | componentType: {SceneTools.InstanceId(comp)}");
                 }
             }
 
@@ -137,8 +134,7 @@ namespace AjisaiFlow.UnityAgent.Editor.Tools
         [AgentTool("List all Renderers under a GameObject (including children). Shows renderer type, material names, and mesh info. Useful for finding all mesh parts of an avatar. Hint: mesh name alone can be misleading (e.g. an SMR named 'Body' may actually be the face mesh when its material is 'Avatar_face'). For critical operations that depend on identifying a specific body part, call ScanAvatarMeshes afterwards to visually confirm each mesh.")]
         public static string ListRenderers(string gameObjectName)
         {
-            var go = FindGO(gameObjectName);
-            if (go == null) return $"Error: GameObject '{gameObjectName}' not found. Use FindObjectsByName to search.";
+            if (!SceneTools.TryResolveTarget(gameObjectName, out var go, out string error)) return error;
 
             var renderers = go.GetComponentsInChildren<Renderer>(true);
             if (renderers.Length == 0) return $"No Renderers found under '{gameObjectName}'.";
@@ -155,7 +151,7 @@ namespace AjisaiFlow.UnityAgent.Editor.Tools
                 string typeName = r.GetType().Name;
                 bool active = r.gameObject.activeInHierarchy;
 
-                sb.AppendLine($"[{typeName}] {path} (Active: {active})");
+                sb.AppendLine($"[{typeName}] {path} (Active: {active}) | {SceneTools.InstanceId(r.gameObject)} | componentType: {SceneTools.InstanceId(r)}");
 
                 // Materials
                 var mats = r.sharedMaterials;
@@ -188,8 +184,7 @@ namespace AjisaiFlow.UnityAgent.Editor.Tools
         [AgentTool("Get the full transform path from root to a GameObject (e.g. Armature/Hips/Spine).")]
         public static string GetTransformPath(string name)
         {
-            var go = FindGO(name);
-            if (go == null) return $"Error: GameObject '{name}' not found. Use FindObjectsByName to search.";
+            if (!SceneTools.TryResolveTarget(name, out var go, out string error)) return error;
 
             return $"Path: {GetFullPath(go.transform)}";
         }
@@ -210,7 +205,7 @@ namespace AjisaiFlow.UnityAgent.Editor.Tools
                     {
                         string path = GetFullPath(t);
                         string active = t.gameObject.activeInHierarchy ? "Active" : "Inactive";
-                        results.Add($"- {path} ({active})");
+                        results.Add($"- {path} ({active}) | {SceneTools.InstanceId(t.gameObject)}");
                     }
                 }
             }
@@ -243,7 +238,7 @@ namespace AjisaiFlow.UnityAgent.Editor.Tools
                         {
                             string path = GetFullPath(t);
                             string active = t.gameObject.activeInHierarchy ? "Active" : "Inactive";
-                            results.Add($"- {path} ({active})");
+                            results.Add($"- {path} ({active}) | {SceneTools.InstanceId(t.gameObject)}");
                         }
                     }
                 }
@@ -268,8 +263,7 @@ namespace AjisaiFlow.UnityAgent.Editor.Tools
         [AgentTool("Select a GameObject in the Unity Editor. Highlights it in Hierarchy and Inspector.")]
         public static string SelectGameObject(string name)
         {
-            var go = FindGO(name);
-            if (go == null) return $"Error: GameObject '{name}' not found. Use FindObjectsByName to search.";
+            if (!SceneTools.TryResolveTarget(name, out var go, out string error)) return error;
 
             Selection.activeGameObject = go;
             EditorGUIUtility.PingObject(go);
@@ -304,7 +298,7 @@ namespace AjisaiFlow.UnityAgent.Editor.Tools
             var sb = new StringBuilder();
             sb.AppendLine($"Selected {matches.Count} object(s) matching '{namePattern}':");
             foreach (var go in matches)
-                sb.AppendLine($"  - {GetFullPath(go.transform)}");
+                sb.AppendLine($"  - {GetFullPath(go.transform)} | {SceneTools.InstanceId(go)}");
 
             return sb.ToString().TrimEnd();
         }

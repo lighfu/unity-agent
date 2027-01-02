@@ -14,10 +14,13 @@ namespace AjisaiFlow.UnityAgent.Editor.Tools
 {
     public static class SceneTools
     {
+        internal const string InstanceIdPrefix = "instanceId:";
+        internal static string InstanceId(Object target) => InstanceIdPrefix + target.GetInstanceID();
+
         internal static GameObject FindReadableTarget(string name)
         {
             if (name.StartsWith("/", System.StringComparison.Ordinal) || name.Contains("::/") ||
-                name.StartsWith("instanceId:", System.StringComparison.OrdinalIgnoreCase))
+                name.StartsWith(InstanceIdPrefix, System.StringComparison.OrdinalIgnoreCase))
                 return TryResolveTarget(name, out var target, out _) ? target : null;
             return MeshAnalysisTools.FindGameObject(name);
         }
@@ -40,10 +43,11 @@ namespace AjisaiFlow.UnityAgent.Editor.Tools
 
             var stage = PrefabStageUtility.GetCurrentPrefabStage();
 
-            if (target.StartsWith("instanceId:", System.StringComparison.OrdinalIgnoreCase) &&
-                int.TryParse(target.Substring("instanceId:".Length), out int id))
+            // An explicit selector must never fall through to a similarly named GameObject.
+            if (target.StartsWith(InstanceIdPrefix, System.StringComparison.OrdinalIgnoreCase))
             {
-                found = EditorUtility.InstanceIDToObject(id) as GameObject;
+                if (int.TryParse(target.Substring(InstanceIdPrefix.Length), out int id) && id != 0)
+                    found = EditorUtility.InstanceIDToObject(id) as GameObject;
                 if (found != null && found.scene.IsValid() && found.scene.isLoaded && !EditorUtility.IsPersistent(found) &&
                     (stage == null || found.scene == stage.scene)) return true;
                 found = null;
@@ -110,7 +114,7 @@ namespace AjisaiFlow.UnityAgent.Editor.Tools
         {
             var stage = PrefabStageUtility.GetCurrentPrefabStage();
             string scene = stage != null && stage.scene == go.scene ? stage.assetPath : SceneLabel(go.scene);
-            return $"'{scene}::/{HierarchyTools.GetFullPath(go.transform)}' (instanceId:{go.GetInstanceID()})";
+            return $"'{scene}::/{HierarchyTools.GetFullPath(go.transform)}' ({InstanceId(go)})";
         }
 
         internal static bool TryResolveCreationParent(string name, out GameObject parent, out string error)
@@ -175,13 +179,13 @@ namespace AjisaiFlow.UnityAgent.Editor.Tools
         [AgentTool("Find if a GameObject exists and return basic info.")]
         public static string FindGameObject(string name)
         {
-            var go = FindReadableTarget(name);
-            if (go == null) return "Result: Not found.";
+            if (!TryResolveTarget(name, out var go, out string error, out bool ambiguous))
+                return ambiguous ? error : "Result: Not found.";
 
             var t = go.transform;
             string info = $"Found '{go.name}'. Local Position: {t.localPosition}, Local Rotation: {t.localEulerAngles}, Scale: {t.localScale}";
             if (t.parent != null) info += $", Parent: {t.parent.name}";
-            return info;
+            return info + $", Target: {DescribeTarget(go)}";
         }
 
         [AgentTool("Set the parent of a child GameObject. worldPositionStays=false (default) SNAPS the child to the parent's local origin AND resets localRotation to identity — useful for fresh attachment. worldPositionStays=true preserves the child's current world position AND rotation (Unity standard behavior) — use this when re-parenting a posed bone or accessory that already sits in the right place.")]

@@ -1,7 +1,6 @@
 using UnityEngine;
 using UnityEditor;
 using System;
-using System.Linq;
 using System.Text;
 
 using AjisaiFlow.UnityAgent.SDK;
@@ -10,23 +9,16 @@ namespace AjisaiFlow.UnityAgent.Editor.Tools
 {
     public static class PropertyTools
     {
-        private static GameObject FindGO(string name) => MeshAnalysisTools.FindGameObject(name);
         [AgentTool("List all serialized properties of a component on a GameObject (name, type, value).")]
         public static string GetComponentProperties(string goName, string componentType)
         {
-            var go = FindGO(goName);
-            if (go == null) return $"Error: GameObject '{goName}' not found. Use FindObjectsByName(\"{goName.Split('/').Last()}\") to search.";
-
-            var type = ComponentTools.FindComponentType(componentType);
-            if (type == null) return $"Error: Component type '{componentType}' not found.";
-
-            var comp = go.GetComponent(type);
-            if (comp == null) return $"Error: Component '{componentType}' not found on '{goName}'.";
+            if (!SceneTools.TryResolveTarget(goName, out var go, out string error)) return error;
+            if (!ComponentTools.TryResolveComponent(go, componentType, out var comp, out error)) return error;
 
             var so = new SerializedObject(comp);
             var prop = so.GetIterator();
             var sb = new StringBuilder();
-            sb.AppendLine($"Properties of {componentType} on '{goName}':");
+            sb.AppendLine($"Properties of {comp.GetType().Name} ({SceneTools.InstanceId(comp)}) on {SceneTools.DescribeTarget(go)}:");
 
             int count = 0;
             bool enterChildren = true;
@@ -45,14 +37,8 @@ namespace AjisaiFlow.UnityAgent.Editor.Tools
         [AgentTool("Get a specific property value from a component.")]
         public static string GetProperty(string goName, string componentType, string propertyPath)
         {
-            var go = FindGO(goName);
-            if (go == null) return $"Error: GameObject '{goName}' not found. Use FindObjectsByName(\"{goName.Split('/').Last()}\") to search.";
-
-            var type = ComponentTools.FindComponentType(componentType);
-            if (type == null) return $"Error: Component type '{componentType}' not found.";
-
-            var comp = go.GetComponent(type);
-            if (comp == null) return $"Error: Component '{componentType}' not found on '{goName}'.";
+            if (!SceneTools.TryResolveTarget(goName, out var go, out string error)) return error;
+            if (!ComponentTools.TryResolveComponent(go, componentType, out var comp, out error)) return error;
 
             var so = new SerializedObject(comp);
             var prop = so.FindProperty(propertyPath);
@@ -64,14 +50,8 @@ namespace AjisaiFlow.UnityAgent.Editor.Tools
         [AgentTool("Set a property value on a component. Supports: Integer, Float (e.g. '0.5'), Boolean ('true'/'false'), String, Enum (by index number). Use GetComponentProperties to see available properties and current values.")]
         public static string SetProperty(string goName, string componentType, string propertyPath, string value)
         {
-            var go = FindGO(goName);
-            if (go == null) return $"Error: GameObject '{goName}' not found. Use FindObjectsByName(\"{goName.Split('/').Last()}\") to search.";
-
-            var type = ComponentTools.FindComponentType(componentType);
-            if (type == null) return $"Error: Component type '{componentType}' not found.";
-
-            var comp = go.GetComponent(type);
-            if (comp == null) return $"Error: Component '{componentType}' not found on '{goName}'.";
+            if (!SceneTools.TryResolveTarget(goName, out var go, out string error)) return error;
+            if (!ComponentTools.TryResolveComponent(go, componentType, out var comp, out error)) return error;
 
             var so = new SerializedObject(comp);
             var prop = so.FindProperty(propertyPath);
@@ -103,7 +83,7 @@ namespace AjisaiFlow.UnityAgent.Editor.Tools
                 }
 
                 so.ApplyModifiedProperties();
-                return $"Success: Set '{propertyPath}' on '{componentType}' to '{value}'.";
+                return $"Success: Set '{propertyPath}' on '{comp.GetType().Name}' to '{value}' at {SceneTools.DescribeTarget(go)} (componentType: {SceneTools.InstanceId(comp)}).";
             }
             catch (FormatException)
             {
@@ -119,8 +99,7 @@ namespace AjisaiFlow.UnityAgent.Editor.Tools
         [AgentTool("List all blend shapes and their weights on a SkinnedMeshRenderer.")]
         public static string ListBlendShapes(string goName)
         {
-            var go = FindGO(goName);
-            if (go == null) return $"Error: GameObject '{goName}' not found. Use FindObjectsByName(\"{goName.Split('/').Last()}\") to search.";
+            if (!SceneTools.TryResolveTarget(goName, out var go, out string error)) return error;
 
             var smr = go.GetComponent<SkinnedMeshRenderer>();
             if (smr == null) return $"Error: No SkinnedMeshRenderer found on '{goName}'.";
@@ -148,8 +127,7 @@ namespace AjisaiFlow.UnityAgent.Editor.Tools
         [AgentTool("Set a blend shape weight by name on a SkinnedMeshRenderer (weight: 0-100).")]
         public static string SetBlendShape(string goName, string blendShapeName, float weight)
         {
-            var go = FindGO(goName);
-            if (go == null) return $"Error: GameObject '{goName}' not found. Use FindObjectsByName(\"{goName.Split('/').Last()}\") to search.";
+            if (!SceneTools.TryResolveTarget(goName, out var go, out string error)) return error;
 
             var smr = go.GetComponent<SkinnedMeshRenderer>();
             if (smr == null) return $"Error: No SkinnedMeshRenderer found on '{goName}'.";

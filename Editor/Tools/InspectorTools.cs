@@ -11,15 +11,13 @@ namespace AjisaiFlow.UnityAgent.Editor.Tools
 {
     public static class InspectorTools
     {
-        private static GameObject FindGO(string name) => SceneTools.FindReadableTarget(name);
         [AgentTool("List ALL components on a GameObject with their enabled state and type info. Shows full Inspector overview.")]
         public static string InspectGameObject(string gameObjectName)
         {
-            var go = FindGO(gameObjectName);
-            if (go == null) return $"Error: GameObject '{gameObjectName}' not found. Use FindObjectsByName to search.";
+            if (!SceneTools.TryResolveTarget(gameObjectName, out var go, out string error)) return error;
 
             var sb = new StringBuilder();
-            sb.AppendLine($"Inspector: '{gameObjectName}'");
+            sb.AppendLine($"Inspector: {SceneTools.DescribeTarget(go)}");
             sb.AppendLine($"  Active: {go.activeSelf}");
             sb.AppendLine($"  Tag: {go.tag}");
             sb.AppendLine($"  Layer: {LayerMask.LayerToName(go.layer)} ({go.layer})");
@@ -55,7 +53,7 @@ namespace AjisaiFlow.UnityAgent.Editor.Tools
                 else if (comp is Collider collider)
                     enabledStr = collider.enabled ? " [ON]" : " [OFF]";
 
-                sb.AppendLine($"    {typeName}{enabledStr} ({fullTypeName})");
+                sb.AppendLine($"    {typeName}{enabledStr} ({fullTypeName}) | componentType: {SceneTools.InstanceId(comp)}");
             }
 
             return sb.ToString().TrimEnd();
@@ -64,18 +62,13 @@ namespace AjisaiFlow.UnityAgent.Editor.Tools
         [AgentTool("Deep inspect a component with ALL properties including nested objects, arrays, and object references. maxDepth controls recursion (default 2). Useful for understanding complex components.")]
         public static string DeepInspectComponent(string gameObjectName, string componentType, int maxDepth = 2)
         {
-            var go = FindGO(gameObjectName);
-            if (go == null) return $"Error: GameObject '{gameObjectName}' not found. Use FindObjectsByName to search.";
+            if (!SceneTools.TryResolveTarget(gameObjectName, out var go, out string error)) return error;
 
-            var type = ComponentTools.FindComponentType(componentType);
-            if (type == null) return $"Error: Component type '{componentType}' not found.";
-
-            var comp = go.GetComponent(type);
-            if (comp == null) return $"Error: Component '{componentType}' not found on '{gameObjectName}'.";
+            if (!ComponentTools.TryResolveComponent(go, componentType, out var comp, out error)) return error;
 
             var so = new SerializedObject(comp);
             var sb = new StringBuilder();
-            sb.AppendLine($"Deep Inspect: {componentType} on '{gameObjectName}'");
+            sb.AppendLine($"Deep Inspect: {comp.GetType().Name} ({SceneTools.InstanceId(comp)}) on {SceneTools.DescribeTarget(go)}");
 
             var prop = so.GetIterator();
             bool enterChildren = true;
@@ -162,7 +155,8 @@ namespace AjisaiFlow.UnityAgent.Editor.Tools
             else
             {
                 bool sceneFound = SceneTools.TryResolveTarget(assetPathOrName, out var sceneGo, out string sceneError, out bool sceneAmbiguous);
-                var paths = assetPathOrName.IndexOf('/') < 0 ? AssetTools.FindExactAssetPaths(assetPathOrName) : Array.Empty<string>();
+                var paths = assetPathOrName.IndexOf('/') < 0 && !assetPathOrName.StartsWith(SceneTools.InstanceIdPrefix, StringComparison.OrdinalIgnoreCase)
+                    ? AssetTools.FindExactAssetPaths(assetPathOrName) : Array.Empty<string>();
                 if (paths.Length > 1 || (paths.Length > 0 && (sceneFound || sceneAmbiguous)))
                     return $"Error: Reference '{assetPathOrName}' is ambiguous. Candidate asset paths: {string.Join(", ", paths.Take(12))}." +
                            (sceneFound ? $" Scene candidate: {SceneTools.DescribeTarget(sceneGo)}." : sceneAmbiguous ? " " + sceneError : "");
