@@ -6,10 +6,14 @@
 
 ## [Unreleased]
 
+## [0.20.0-alpha.2] - 2027-01-02
+
+UnityAgent Editor の先行版です。MCP で複数の情報をまとめて取得し、スクリプトの変更やジョブの結果をそのまま待てるようになりました。
+
 ### Added
 
-- Bridge の `ExecuteUnityTool` に `followSeconds` を追加しました。`ApplyScriptChanges` の再読み込みと `RunEditorScriptAsync` のジョブ完了を、元の処理を再送せずに最長50秒待てます。
-- `ExecuteUnityBatch` で、エディターの状態や階層などの読み取りを最大8件まとめて実行できます。個々の成功・失敗と長い結果の参照先を返します。
+- Bridge の `ExecuteUnityTool` に `followSeconds` を追加しました。`ApplyScriptChanges` の再読み込みと `RunEditorScriptAsync` のジョブ完了を、元の処理を再送せずに最長50秒待てます。期限を過ぎても、返された `callId` で結果を確認できます。
+- `ExecuteUnityBatch` で、エディターの状態や階層など15種類の読み取り操作から最大8件をまとめて実行できます。各項目の成功・失敗と長い結果の参照先を返します。`SearchUnityTool` のJSON結果にある `batchable` で対象を判別できます。
 
 ### Changed
 
@@ -898,7 +902,9 @@ UnityAgent Editor の先行版です。MCP クライアントからツールの�
 - Claude CLI プロバイダーが出力をリアルタイムに流していなかった
 - 固定のタイムアウトを、無応答の時間で判定するタイムアウトに変えた。応答中なのにタイムアウトする誤判定を防ぐ
 
-[Unreleased]: https://github.com/lighfu/unity-agent/compare/editor-v0.18.0-alpha.3...HEAD
+[Unreleased]: https://github.com/lighfu/unity-agent/compare/editor-v0.20.0-alpha.2...HEAD
+[0.20.0-alpha.2]: https://github.com/lighfu/unity-agent/compare/editor-v0.20.0-alpha.1...editor-v0.20.0-alpha.2
+[0.20.0-alpha.1]: https://github.com/lighfu/unity-agent/releases/tag/editor-v0.20.0-alpha.1
 [0.18.0-alpha.3]: https://github.com/lighfu/unity-agent/compare/editor-v0.18.0-alpha.2...editor-v0.18.0-alpha.3
 [0.18.0-alpha.2]: https://github.com/lighfu/unity-agent/compare/editor-v0.18.0-alpha.1...editor-v0.18.0-alpha.2
 [0.18.0-alpha.1]: https://github.com/lighfu/unity-agent/compare/editor-v0.17.0...editor-v0.18.0-alpha.1
