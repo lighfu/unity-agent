@@ -286,6 +286,7 @@ a package's source path and imported assets.", Risk = ToolRisk.Caution, RiskExpl
                     result = PollApplyRun(run, deadline);
                     if (result == null) yield return null;
                 }
+                if (Invoker.CurrentCall != null) Invoker.CurrentCall.FollowPending = !run.IsFinal;
                 yield return ApplyWithNotes(notes, result);
             }
             finally

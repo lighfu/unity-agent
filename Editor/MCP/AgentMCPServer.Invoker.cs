@@ -79,6 +79,11 @@ namespace AjisaiFlow.UnityAgent.Editor.MCP
                 // されているので、ここから FindTool で普通に見つかる)
             }
 
+            InvokeRegistered(call);
+        }
+
+        static void InvokeRegistered(PendingCall call, bool batchItem = false)
+        {
             var toolInfo = FindTool(call.ToolName);
             if (toolInfo == null)
             {
@@ -93,6 +98,12 @@ namespace AjisaiFlow.UnityAgent.Editor.MCP
 
             var info = toolInfo.Value;
             var method = info.method;
+
+            if (batchItem && !CanBatch(info))
+            {
+                call.SetError($"Tool '{method.Name}' is not an approved read-only batch tool.", null, -32602);
+                return;
+            }
 
             // 有効化 + リスクゲート (tools/list と同じ判定を再適用)
             if (!AgentSettings.IsToolEnabled(method.Name, info.isExternal))
@@ -176,6 +187,13 @@ namespace AjisaiFlow.UnityAgent.Editor.MCP
             string resStr = rawResult?.ToString() ?? "Success (No return value)";
 
             // AskUser 等のユーザー対話ツールが sentinel を返した場合は UI 側で選択を待つ
+            if (batchItem)
+            {
+                // Only synchronous text queries are allowed. Do not consume another
+                // tool's pending image or enter the user-choice path for a query.
+                call.SetResult(resStr);
+                return;
+            }
             if (resStr == "__WAITING_USER_CHOICE__")
             {
                 AgentLogger.Info(LogTag.MCP, $"invoke WAITING_USER_CHOICE tool={method.Name} question=\"{Truncate(UserChoiceState.Question ?? "", 80)}\"");
@@ -636,8 +654,105 @@ namespace AjisaiFlow.UnityAgent.Editor.MCP
         static readonly string[] SearchToolArguments = { "query", "limit", "offset", "format" };
         static readonly string[] DescribeToolArguments = { "name" };
 
+        // Risk alone is not a read-only guarantee (e.g. SelectGameObject changes Selection).
+        // Bind the allowlist to the actual built-in type, not a matching SDK method name.
+        internal const int MaxBatchCalls = 8;
+        static readonly Dictionary<string, string> BatchTools = new Dictionary<string, string>(StringComparer.Ordinal)
+        {
+            ["GetEditorState"] = "EditorStateTools",
+            ["GetPlayModeState"] = "EditorStateTools",
+            ["GetSceneInfo"] = "SceneManagementTools",
+            ["ListLoadedScenes"] = "SceneManagementTools",
+            ["GetConsoleLogs"] = "ConsoleTools",
+            ["ListRootObjects"] = "HierarchyTools",
+            ["ListChildren"] = "HierarchyTools",
+            ["GetHierarchyTree"] = "HierarchyTools",
+            ["FindObjectsByName"] = "HierarchyTools",
+            ["FindObjectsByComponent"] = "HierarchyTools",
+            ["GetTransformPath"] = "HierarchyTools",
+            ["GetTransform"] = "SceneTools",
+            ["InspectGameObject"] = "InspectorTools",
+            ["GetComponentProperties"] = "PropertyTools",
+            ["GetProperty"] = "PropertyTools",
+        };
+
+        internal static IEnumerable<string> BatchNames => BatchTools.Keys;
+
+        internal static bool CanBatch(ToolRegistry.ToolInfo info)
+        {
+            var method = info.method;
+            var type = method.DeclaringType;
+            return !info.isExternal && info.resolvedRisk == ToolRisk.Safe && method.ReturnType == typeof(string)
+                && type?.Assembly == typeof(Invoker).Assembly && type.Namespace == "AjisaiFlow.UnityAgent.Editor.Tools"
+                && BatchTools.TryGetValue(method.Name, out string owner) && type.Name == owner;
+        }
+
+        static readonly string[] BatchKeys = { "calls" };
+        static readonly string[] BatchItemKeys = { "name", "arguments" };
+
+        static void InvokeBatch(PendingCall call)
+        {
+            var args = call.Arguments;
+            var calls = args["calls"];
+            string error = CheckKnownArguments("ExecuteUnityBatch", args, BatchKeys, ignoreCase: false);
+            if (error != null || calls.Type != JNode.JType.Array || calls.Count < 1 || calls.Count > MaxBatchCalls)
+            {
+                call.SetError(error ?? $"ExecuteUnityBatch requires an array of 1 to {MaxBatchCalls} calls.", null, -32602);
+                return;
+            }
+
+            var results = JNode.Arr();
+            int succeeded = 0;
+            foreach (var item in calls.AsArray)
+            {
+                var output = InvokeBatchItem(item, results.Count);
+                if (output["ok"].AsBool) succeeded++;
+                results.AsArray.Add(output);
+            }
+            call.SetResult(JNode.Obj(("succeeded", JNode.Num(succeeded)),
+                ("failed", JNode.Num(calls.Count - succeeded)), ("results", results)).ToJson());
+        }
+
+        static JNode InvokeBatchItem(JNode item, int index)
+        {
+            bool isObject = item.Type == JNode.JType.Object;
+            string name = isObject && item["name"].Type == JNode.JType.String ? item["name"].AsString : "";
+            var result = JNode.Obj(("index", JNode.Num(index)), ("name", JNode.Str(ToolResultRequest.PreviewKey(name))));
+            JNode Failed(int code, string reason)
+            {
+                result.AsObject.Add("ok", JNode.Bool(false));
+                result.AsObject.Add("error", JNode.Obj(("code", JNode.Num(code)), ("message", JNode.Str(reason))));
+                return result;
+            }
+            if (string.IsNullOrWhiteSpace(name) || name.Length > 96)
+                return Failed(-32602, "Each call must have a valid tool name.");
+            string error = CheckKnownArguments("ExecuteUnityBatch item", item, BatchItemKeys, ignoreCase: false);
+            if (error != null) return Failed(-32602, error);
+            if (item.Has("arguments") && item["arguments"].Type != JNode.JType.Object)
+                return Failed(-32602, "Each call's arguments must be an object.");
+
+            // Deliberately skip meta dispatch. Every item still goes through the normal
+            // enabled/risk checks, argument binding and tool error handling.
+            var child = new PendingCall(name, item.Has("arguments") ? item["arguments"] : JNode.Obj());
+            child.MarkExecutionStart();
+            InvokeRegistered(child, batchItem: true);
+            if (child.Error != null || child.ToolFailure != null)
+                return Failed(child.ErrorCode, child.Error ?? child.ResultText);
+            result.AsObject.Add("ok", JNode.Bool(true));
+            if (ToolResultPager.IsSavedPage(child.ResultText))
+                result.AsObject.Add("snapshot", JNode.Parse(child.ResultText));
+            else
+                result.AsObject.Add("text", JNode.Str(child.ResultText));
+            return result;
+        }
+
         static bool TryInvokeMetaTool(PendingCall call)
         {
+            if (call.ToolName == "ExecuteUnityBatch")
+            {
+                InvokeBatch(call);
+                return true;
+            }
             // Meta tools read their keys case-insensitively, like ordinary tools bound by
             // BindArguments, so case variants are accepted and anything else is rejected (#35).
             if (call.ToolName == "SearchUnityTool")

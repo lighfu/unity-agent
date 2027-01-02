@@ -6,6 +6,15 @@
 
 ## [Unreleased]
 
+### Added
+
+- Bridge の `ExecuteUnityTool` に `followSeconds` を追加しました。`ApplyScriptChanges` の再読み込みと `RunEditorScriptAsync` のジョブ完了を、元の処理を再送せずに最長50秒待てます。
+- `ExecuteUnityBatch` で、エディターの状態や階層などの読み取りを最大8件まとめて実行できます。個々の成功・失敗と長い結果の参照先を返します。
+
+### Changed
+
+- 階層検索とインスペクターで表示した `instanceId:` をプロパティの取得・変更に使えます。名前やパス、コンポーネント型だけでは対象が一意に決まらない場合は、候補を返して操作を止めます。
+
 ## [0.20.0-alpha.1] - 2027-01-02
 
 UnityAgent Editor の先行版です。MCP クライアントからツールの引数をまとめて調べたり、Unity の再読み込みで途切れた処理の結果を確認したりできます。

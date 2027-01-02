@@ -186,6 +186,47 @@ For example, an unknown tool name or invalid argument is a JSON-RPC error. A too
 the request and reports a missing scene target is an execution error. This distinction lets a
 client decide which input to correct and whether it needs to verify the previous operation.
 
+## Batch read-only queries
+
+Use `SearchUnityTool` with `format="json"` and choose tools marked `batchable`.
+Send one to eight queries to `ExecuteUnityBatch`. For example, to inspect the
+current scene and check for recent console errors, send
+
+```json
+{"calls":[{"name":"GetSceneInfo"},{"name":"GetConsoleLogs","arguments":{"severity":"error","maxEntries":5}}]}
+```
+
+Supply any reservation's `leaseToken` once on the outer request. The Editor checks
+permissions and arguments for every item in order. Each entry in `results` has an
+`index`, `name` and `ok` flag. Read `text` or `snapshot` on success and `error` on
+failure. A failed item does not cancel later queries. Use `ReadUnityToolResultPage`
+to continue a paged response or an individual snapshot.
+
+## Follow a compile or script job
+
+For a single response that includes the final verdict or job result, set `followSeconds`
+on the outer `ExecuteUnityTool` request. It accepts whole seconds from 0 to 50. Omitting
+it or passing 0 keeps the usual single-call behavior. Only the Bridge supports this option.
+
+```json
+{"name":"ApplyScriptChanges","arguments":{},"followSeconds":45}
+```
+
+```json
+{"name":"RunEditorScriptAsync","arguments":{"code":"return UnityEngine.Application.unityVersion;"},"followSeconds":30}
+```
+
+The time budget includes the first call, reloads and subsequent result lookups. A shorter
+`detachAfterSeconds` takes precedence. The Bridge sends the original action once. It uses
+the original call ID as `resumeId` for subsequent `ApplyScriptChanges` requests or as
+`jobId` for `GetJobResult`. Each lookup uses the same reservation credentials and result
+paging options. After a disconnect, automatic lookups require the same authenticated Editor
+PID. A client disconnect stops tracking and does not terminate a running operation.
+
+The Editor marks pending results in the Bridge protocol. Older Editors without this marker
+may return the initial receipt. If the time budget expires, use the original ID in the
+response to check the outcome before starting any new work.
+
 ## Recover a script operation after a reload
 
 If the Bridge reports `-32003` during a reload, wait for the same Editor to reconnect. Use the original

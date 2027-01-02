@@ -36,8 +36,10 @@ namespace AjisaiFlow.UnityAgent.Editor.MCP
             internal readonly JNode Failure;
             internal readonly byte[] ImageBytes;
             internal readonly string ImageMimeType;
-            internal Outcome(string text, JNode failure, byte[] imageBytes = null, string imageMimeType = null)
+            internal readonly bool FollowPending;
+            internal Outcome(string text, JNode failure, byte[] imageBytes = null, string imageMimeType = null, bool followPending = false)
             {
+                FollowPending = followPending;
                 Text = text; Failure = failure; ImageBytes = imageBytes; ImageMimeType = imageMimeType;
             }
         }
@@ -145,14 +147,15 @@ namespace AjisaiFlow.UnityAgent.Editor.MCP
                         : ToolResultRequest.FormatError(targetName, text, resultOptions), failure, answer.ImageBytes, answer.ImageMimeType);
                 };
             }
-            var work = MatchCore(toolName, args, depth: 0);
+            bool pending = false;
+            var work = MatchCore(toolName, args, 0, value => pending = value);
             return work == null ? null : () =>
             {
                 string text = work();
                 JNode failure = MCPToolFailure.FromText(targetName, text);
                 if (aliasInfo != null) text = aliasInfo + "\n\n" + text;
                 return new Outcome(failure == null ? ToolResultRequest.Format(targetName, text, resultOptions)
-                    : ToolResultRequest.FormatError(targetName, text, resultOptions), failure);
+                    : ToolResultRequest.FormatError(targetName, text, resultOptions), failure, followPending: pending && failure == null);
             };
         }
 
@@ -277,7 +280,7 @@ namespace AjisaiFlow.UnityAgent.Editor.MCP
             return key;
         }
 
-        static Func<string> MatchCore(string toolName, JNode args, int depth)
+        static Func<string> MatchCore(string toolName, JNode args, int depth, Action<bool> reportPending)
         {
             if (ToolResultRequest.IsReader(toolName))
             {
@@ -295,7 +298,7 @@ namespace AjisaiFlow.UnityAgent.Editor.MCP
                 // refused by the Invoker anyway.
                 case "ExecuteUnityTool":
                     if (depth > 0 || args == null) return null;
-                    return MatchCore(args["name"].AsString ?? "", args["arguments"], depth + 1);
+                    return MatchCore(args["name"].AsString ?? "", args["arguments"], depth + 1, reportPending);
 
                 case "GetEditorState":
                     return Tools.EditorStateTools.GetEditorState;
@@ -337,7 +340,7 @@ namespace AjisaiFlow.UnityAgent.Editor.MCP
                     return Tools.VRChatUploadTools.MatchWorldUploadOffMainThread(Str(args, "jobId"), Int(args, "waitSeconds"));
 
                 case "GetJobResult":
-                    return Tools.ScriptJobTools.MatchOffMainThread(Str(args, "jobId"), Int(args, "waitSeconds"));
+                    return Tools.ScriptJobTools.MatchOffMainThread(Str(args, "jobId"), Int(args, "waitSeconds"), reportPending);
 
                 default:
                     return null;

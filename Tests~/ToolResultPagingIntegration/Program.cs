@@ -24,7 +24,7 @@ internal static class Program
                 && seedError.Contains("initialized"), "reader allowed before gate seed");
             ListenerThreadTools.RefreshReaderGateOnMainThread();
             Invocation(); Validation(); MutationBinding(); AsyncImagesErrors(); ErrorPageAuthenticity(); ReaderGate(); RiskLimitMessages(); ClientWaitClamp(); FastRoutes(); TargetAliases(); SearchAndSchemas(); HttpRoutes(); OAuthRoutes(); BridgeRoutes(); CallLedger();
-            ApplyResumeAfterReload(); SearchWithParameters();
+            ApplyResumeAfterReload(); SearchWithParameters(); ReadOnlyBatch();
             Console.WriteLine("Tool result paging integration tests passed: " + _checks + " checks.");
             return 0;
         }
@@ -520,7 +520,7 @@ internal static class Program
     static void SearchAndSchemas()
     {
         var listing = Handlers.HandleToolsList(JNode.Obj())["tools"].AsArray;
-        Assert(listing.Count == 4, "top-level tool surface expanded");
+        Assert(listing.Count == 5, "unexpected top-level tool surface");
         var execute = listing.Single(x => x["name"].AsString == "ExecuteUnityTool")["inputSchema"]["properties"];
         Assert(execute["resultOffset"]["default"].AsInt == 0 && execute["resultLimit"]["default"].AsInt == 50 && execute["resultMaxChars"]["default"].AsInt == 8192, "envelope schema mismatch");
         var search = Invoke("SearchUnityTool", JNode.Obj(("query", JNode.Str("paging fixture")), ("limit", JNode.Num(2))));
@@ -588,6 +588,51 @@ internal static class Program
         Assert(ToolCallLedger.Lookup("", 0).Text.Contains("resumeId: apply-22222222"), "missing resumeId in call list");
         ToolCallLedger.ResetForTests();
     }
+    static void ReadOnlyBatch()
+    {
+        var schema = Handlers.HandleToolsList(JNode.Obj())["tools"].AsArray.Single(x =>
+            x["name"].AsString == "ExecuteUnityBatch")["inputSchema"]["properties"]["calls"];
+        Assert(schema["maxItems"].AsInt == 8 && schema["minItems"].AsInt == 1, "batch limits");
+        var allowed = schema["items"]["properties"]["name"]["enum"].AsArray.Select(x => x.AsString).ToArray();
+        Assert(allowed.Contains("InspectGameObject") && !allowed.Contains("SelectGameObject"), "batch list");
+        JNode Item(string name, JNode args = null) => JNode.Obj(("name", JNode.Str(name)), ("arguments", args ?? JNode.Obj()));
+        JNode Batch(params JNode[] calls) => JNode.Obj(("calls", JNode.Arr(calls)));
+        var inspect = Item("InspectGameObject", JNode.Obj(("gameObjectName", JNode.Str("Camera"))));
+        var console = Item("GetConsoleLogs", JNode.Obj(("logType", JNode.Str("warning"))));
+        int creates = SceneTools.Creates;
+        var args = Batch(console, Item("CreateGameObject", JNode.Obj(("name", JNode.Str("notCreated")))),
+            Item("SelectGameObject", JNode.Obj(("name", JNode.Str("Camera")))), Item("ExecuteUnityBatch"),
+            Item("ExecuteUnityTool", Envelope("CreateGameObject")), Item("GetConsoleLogs", JNode.Obj(("typo", JNode.Str("x")))),
+            Item("RunEditorScriptAsync"), inspect);
+        var batch = JNode.Parse(Invoke("ExecuteUnityBatch", args).ResultText);
+        Assert(batch["succeeded"].AsInt == 2 && batch["failed"].AsInt == 6 && SceneTools.Creates == creates,
+            "batch executed a blocked call or skipped good calls: " + batch.ToJson());
+        var items = batch["results"].AsArray;
+        Assert(items.Count == 8 && items[0]["text"].AsString.Contains("warning") && items[7]["text"].AsString == "Camera", "order or alias lost");
+        for (int i = 1; i < 7; i++)
+            Assert(items[i]["index"].AsInt == i && !items[i]["ok"].AsBool && items[i]["error"]["code"].AsInt < 0,
+                "missing per-item error " + i);
+        foreach (var bad in new[] { JNode.Obj(), Batch(), Batch(Enumerable.Repeat(console, 9).ToArray()),
+            JNode.Obj(("calls", JNode.Str("bad"))), JNode.Obj(("calls", JNode.Arr(console)), ("ignoreErrors", JNode.Bool(true))) })
+            Assert(Invoke("ExecuteUnityBatch", bad).ErrorCode == -32602, "invalid batch accepted");
+        var invalid = Batch(JNode.NullNode, JNode.Num(0), Item("InspectGameObject"), Item("GetConsoleLogs", JNode.Str("bad")),
+            JNode.Obj(("name", JNode.Str("GetConsoleLogs")), ("argumants", JNode.Obj())));
+        Assert(JNode.Parse(Invoke("ExecuteUnityBatch", invalid).ResultText)["failed"].AsInt == 5, "malformed item succeeded");
+        try
+        {
+            AgentSettings.DisabledTool = "GetConsoleLogs";
+            var disabled = JNode.Parse(Invoke("ExecuteUnityTool", Envelope("ExecuteUnityBatch", Batch(console, inspect))).ResultText);
+            Assert(disabled["failed"].AsInt == 1 && disabled["results"][0]["error"]["code"].AsInt == -32000, "disabled tool executed");
+        }
+        finally { AgentSettings.DisabledTool = null; }
+        var runtime = Batch(Item("InspectGameObject", JNode.Obj(("gameObjectName", JNode.Str("Error: missing")))), inspect);
+        Assert(JNode.Parse(Invoke("ExecuteUnityBatch", runtime).ResultText)["failed"].AsInt == 1, "text error counted as success");
+        var longText = Batch(Item("InspectGameObject", JNode.Obj(("gameObjectName", JNode.Str(FixtureTools.LongText)))));
+        var snapshot = JNode.Parse(Invoke("ExecuteUnityBatch", longText).ResultText)["results"][0]["snapshot"];
+        Assert(snapshot["page"]["hasMore"].AsBool && JoinPages(snapshot.ToJson(), x =>
+            Invoke("ReadUnityToolResultPage", x).ResultText) == FixtureTools.LongText, "batch lost long response");
+    }
+
     static void SearchWithParameters()
     {
         var schema = Handlers.HandleToolsList(JNode.Obj())["tools"].AsArray.Single(t => t["name"].AsString == "SearchUnityTool");
@@ -595,6 +640,9 @@ internal static class Program
         var args = JNode.Obj(("query", JNode.Str("GetConsoleLogs InspectGameObject")), ("format", JNode.Str("json")));
         var result = JNode.Parse(Invoke("SearchUnityTool", args).ResultText);
         Assert(result["page"]["total"].AsInt == 2 && result["tools"].Count == 2, "exact tool search did not return both schemas");
+        Assert(result["tools"].AsArray.All(t => t["batchable"].AsBool), "batch support missing in search");
+        var select = JNode.Parse(Handlers.ImplSearchTool("SelectGameObject", 1, json: true))["tools"][0];
+        Assert(select.Has("batchable") && !select["batchable"].AsBool, "selection must not be advertised for batching");
         var console = result["tools"][0];
         Assert(console["name"].AsString == "GetConsoleLogs" && console["risk"].AsString == "Safe"
             && console["inputSchema"]["properties"]["severity"]["default"].AsString == "all"
@@ -805,6 +853,15 @@ internal static class Program
             var first = Send("ExecuteUnityTool", Envelope("GetPagingFixture", limit: 4));
             var page = JNode.Parse(first["text"].AsString);
             Assert(first["type"].AsString == "result" && page["page"]["returned"].AsInt == 4 && FixtureTools.Calls == before + 1, "C# Bridge envelope not honored");
+            var accepted = Send("ExecuteUnityTool", Envelope("RunEditorScriptAsync"));
+            Assert(accepted["followPending"].AsBool, "accepted job is not marked for Bridge follow");
+            foreach (string job in new[] { "pending", "done" })
+            {
+                var poll = Send("ExecuteUnityTool", Envelope("GetJobResult", JNode.Obj(("jobId", JNode.Str(job))), limit: 1), false);
+                Assert(poll["followPending"].AsBool == (job == "pending"), "job state lost across paging");
+            }
+            var batched = Send("ExecuteUnityBatch", JNode.Obj(("calls", JNode.Arr(JNode.Obj(("name", JNode.Str("GetConsoleLogs")))))));
+            Assert(JNode.Parse(batched["text"].AsString)["succeeded"].AsInt == 1, "Bridge batch call failed");
             var image = Send("GetPagingImageFixture", JNode.Obj());
             Assert(image["imageBase64"].AsString == "AQID" && image["imageMimeType"].AsString == "image/test", "C# Bridge image frame changed");
             MainThreadWatchdog.Stalled = true;

@@ -83,7 +83,7 @@ func TestPagingEnvelopeAndSnapshotTextSurviveBridge(t *testing.T) {
 
 func TestPagingSchemasKeepEditorToolSurfaceAndEnvelopeDefaults(t *testing.T) {
 	tools := newBridge("secret").handleToolsList()["tools"].([]any)
-	editorTools := map[string]bool{"SearchUnityTool": true, "DescribeUnityTool": true, "ExecuteUnityTool": true, "GetUnityAgentInfo": true}
+	editorTools := map[string]bool{"SearchUnityTool": true, "DescribeUnityTool": true, "ExecuteUnityTool": true, "GetUnityAgentInfo": true, "ExecuteUnityBatch": true}
 	for _, raw := range tools {
 		tool := raw.(map[string]any)
 		name := tool["name"].(string)
@@ -95,6 +95,12 @@ func TestPagingSchemasKeepEditorToolSurfaceAndEnvelopeDefaults(t *testing.T) {
 		}
 		delete(editorTools, name)
 		properties := tool["inputSchema"].(map[string]any)["properties"].(map[string]any)
+		if name == "ExecuteUnityBatch" {
+			calls := properties["calls"].(map[string]any)
+			if calls["maxItems"] != 8 || calls["minItems"] != 1 || properties["leaseToken"] == nil {
+				t.Fatalf("unexpected batch schema: %+v", properties)
+			}
+		}
 		if tool["name"] == "ExecuteUnityTool" {
 			for key, expected := range map[string][]int{"resultOffset": {0, 0}, "resultLimit": {50, 1, 200}, "resultMaxChars": {8192, 1024, 32768}} {
 				property := properties[key].(map[string]any)

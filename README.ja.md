@@ -81,7 +81,10 @@ Modular Avatar · NDMF · VRCFury · Avatar Optimizer (AAO) · lilToon · FaceEm
 
 ### MCP でツールを探す・処理の続きを確認する
 
-- `SearchUnityTool` に `{"query":"GetConsoleLogs InspectGameObject","format":"json","limit":2}` を渡すと、候補ごとにリスク、必須引数、型、既定値が返ります。次の候補は同じ条件で `offset` に `page.nextOffset` を指定して取得できます。
+- `ExecuteUnityBatch` に `{"calls":[{"name":"GetEditorState"},{"name":"ListRootObjects"}]}` を渡すと、指定順に最大8件の読み取りをまとめて実行できます。利用できるツールは入力スキーマの `calls.items.properties.name.enum` にあります。各項目の `ok` を確認してください。成功時は `text` または長い結果の `snapshot`、失敗時は `error` が返り、残りの項目も処理されます。
+- 同名のオブジェクトがあるときは、`FindObjectsByName` で返った `instanceId:123` を `InspectGameObject` の `gameObjectName` に渡します。同じ型のコンポーネントが複数ある場合は、検査結果のコンポーネントIDも使います。たとえば `GetProperty` の引数は `{"goName":"instanceId:123","componentType":"instanceId:456","propertyPath":"m_Enabled"}` です。IDは現在のEditorで取得したものに置き換えてください。
+- Bridge モードでは `ExecuteUnityTool` に `{"name":"ApplyScriptChanges","arguments":{},"followSeconds":45}` を渡すと、再読み込みをまたいで結果を待てます。`RunEditorScriptAsync` にも使えます。初回の実行から最長50秒で、`detachAfterSeconds` が短ければそちらが優先されます。省略時と0の場合は自動追跡しません。期限に達したら、再実行の前に返された `callId` で結果を確認してください。
+- `SearchUnityTool` に `{"query":"GetConsoleLogs InspectGameObject","format":"json","limit":2}` を渡すと、候補ごとにリスク、一括実行の可否（`batchable`）、必須引数、型、既定値が返ります。次の候補は同じ条件で `offset` に `page.nextOffset` を指定して取得できます。
 - Bridge モードでコンパイル中や再接続中なら、`GetUnityConnectionStatus` に `{"waitSeconds":30}` を渡すと最長30秒待てます。期限が来てもその時点の状態が返るので、次の操作の前に `readiness` が `ready` か確認します。ダイアログが出た場合は `dialog_wait` がすぐに返ります。
 - ドメインリロードで応答が切れたら、同じエディターに再接続し、元の `callId` を使って結果を確認します。`ApplyScriptChanges` では `resumeId` に、`RunEditorScriptAsync` の結果を読むときは `GetJobResult` の `jobId` に指定します。ID が分からない場合は `ExecuteUnityTool` に `{"name":"GetToolCallResult","arguments":{}}` を渡すと直近の呼び出しを確認できます。履歴が消えている場合は、再実行する前にプロジェクトの状態を確認してください。
 

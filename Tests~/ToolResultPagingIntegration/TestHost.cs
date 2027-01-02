@@ -144,7 +144,11 @@ namespace AjisaiFlow.UnityAgent.Editor.Tools
         public static IEnumerator GetJobResult(string jobId, int waitSeconds = 0) { yield return FixtureTools.LongText; }
         internal static string LastJob;
         internal static int LastWait;
-        internal static Func<string> MatchOffMainThread(string job, int wait) { LastJob = job; LastWait = wait; return () => FixtureTools.LongText; }
+        internal static Func<string> MatchOffMainThread(string job, int wait, Action<bool> reportPending = null)
+        {
+            LastJob = job; LastWait = wait;
+            return () => { reportPending?.Invoke(job == "pending"); return FixtureTools.LongText; };
+        }
     }
     internal static class ToolUtility
     {
@@ -190,6 +194,7 @@ namespace AjisaiFlow.UnityAgent.Editor.Tools
         public static string RunEditorScriptAsync()
         {
             MCP.ToolCallLedger.TrackReceipt(MCP.Invoker.CurrentCall, nameof(RunEditorScriptAsync), "job-33333333");
+            if (MCP.Invoker.CurrentCall != null) MCP.Invoker.CurrentCall.FollowPending = true;
             return "jobId: job-33333333";
         }
     }

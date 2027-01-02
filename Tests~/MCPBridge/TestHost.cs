@@ -188,8 +188,9 @@ namespace AjisaiFlow.UnityAgent.Editor.MCP
             internal readonly JNode Failure;
             internal readonly byte[] ImageBytes;
             internal readonly string ImageMimeType;
-            internal Outcome(string text, JNode failure, byte[] imageBytes = null, string imageMimeType = null)
-            { Text = text; Failure = failure; ImageBytes = imageBytes; ImageMimeType = imageMimeType; }
+            internal readonly bool FollowPending;
+            internal Outcome(string text, JNode failure, byte[] imageBytes = null, string imageMimeType = null, bool followPending = false)
+            { Text = text; Failure = failure; ImageBytes = imageBytes; ImageMimeType = imageMimeType; FollowPending = followPending; }
         }
     }
     internal static class ToolResultRequest

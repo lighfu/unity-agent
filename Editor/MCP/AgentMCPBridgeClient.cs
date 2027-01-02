@@ -380,7 +380,7 @@ namespace AjisaiFlow.UnityAgent.Editor.MCP
                                     MCPToolFailure.Execution(targetName, reason, detail));
                                 return;
                             }
-                            SendResultFrame(tcp, fastId, fastTool, outcome.Text, outcome.Failure, outcome.ImageBytes, outcome.ImageMimeType);
+                            SendResultFrame(tcp, fastId, fastTool, outcome.Text, outcome.Failure, outcome.ImageBytes, outcome.ImageMimeType, outcome.FollowPending);
                         });
                         continue;
                     }
@@ -558,7 +558,7 @@ namespace AjisaiFlow.UnityAgent.Editor.MCP
         /// API, so the listener-thread tools can answer while the main thread is held.
         /// </summary>
         void SendResultFrame(TcpClient tcp, string id, string tool, string text, JNode failure,
-                             byte[] imageBytes = null, string imageMimeType = null)
+                             byte[] imageBytes = null, string imageMimeType = null, bool followPending = false)
         {
             if (!IsCurrentConnection(tcp))
             {
@@ -574,6 +574,7 @@ namespace AjisaiFlow.UnityAgent.Editor.MCP
                     ("text", JNode.Str(text ?? ""))
                 );
                 if (failure != null) msg.AsObject.Add("failure", failure);
+                if (followPending) msg.AsObject.Add("followPending", JNode.Bool(true));
                 if (imageBytes != null && imageBytes.Length > 0)
                 {
                     msg.AsObject.Add("imageBase64", JNode.Str(Convert.ToBase64String(imageBytes)));
@@ -657,6 +658,8 @@ namespace AjisaiFlow.UnityAgent.Editor.MCP
                         ("ok", JNode.Bool(true)),
                         ("text", JNode.Str(call.ResultText ?? "")),
                     };
+                    if (call.Record?.FollowPending == true && call.ToolFailure == null)
+                        fields.Add(("followPending", JNode.Bool(true)));
                     if (call.ImageBytes != null && call.ImageBytes.Length > 0)
                     {
                         // Bridge relays an optional base64 image alongside the text summary

@@ -101,7 +101,9 @@ type pendingCall struct {
 	// Lets the connection's cleanup fail exactly the calls that died with it — not the ones
 	// still queued, and not ones already re-dispatched on a newer connection. Guarded by
 	// Bridge.mu.
-	DispatchedOn net.Conn
+	DispatchedOn  net.Conn
+	DispatchedPID int          // authenticated Unity PID captured at the actual write
+	FollowOf      *pendingCall // original call, only for Bridge-generated receipt lookups
 }
 
 type callResult struct {
@@ -118,6 +120,7 @@ type callResult struct {
 	ImageBase64   string
 	ImageMimeType string
 	LeaseStatus   *unityLeaseStatus
+	FollowPending bool // trusted Editor metadata, independent of result text and paging
 }
 
 // Error code for a call that was dispatched to Unity and then orphaned by the connection
@@ -244,6 +247,7 @@ type wireMsg struct {
 	Data          string          `json:"data,omitempty"`
 	Reason        string          `json:"reason,omitempty"`
 	Failure       *toolFailure    `json:"failure,omitempty"`
+	FollowPending bool            `json:"followPending,omitempty"`
 	ImageBase64   string          `json:"imageBase64,omitempty"`
 	ImageMimeType string          `json:"imageMimeType,omitempty"`
 	AbortIfQueued bool            `json:"abortIfQueued,omitempty"`
@@ -435,7 +439,7 @@ func (b *Bridge) handleUnityConn(conn net.Conn) {
 			})
 		case "result":
 			b.deliverResult(conn, msg.ID, callResult{
-				OK: true, Text: msg.Text, Failure: msg.Failure,
+				OK: true, Text: msg.Text, Failure: msg.Failure, FollowPending: msg.FollowPending,
 				ImageBase64: msg.ImageBase64, ImageMimeType: msg.ImageMimeType,
 			})
 		case "error":
@@ -553,10 +557,16 @@ func (b *Bridge) dispatchToUnity(call *pendingCall) error {
 		b.queueWhenDown = append(b.queueWhenDown, call)
 		return nil
 	}
+	// Check under the same lock as the write, including when flushing a reconnect queue.
+	if origin := call.FollowOf; origin != nil && origin.DispatchedOn != b.unityConn &&
+		(origin.DispatchedPID <= 0 || origin.DispatchedPID != b.ownerUnityPID) {
+		return errFollowEditorChanged
+	}
 	// Mark before writing: if the write itself fails the caller drops the call from pending
 	// anyway, and marking late would leave a window where the connection dies between the
 	// write and the mark and the call is never failed.
 	call.DispatchedOn = b.unityConn
+	call.DispatchedPID = b.ownerUnityPID
 	return b.writeUnityFrameLocked(wireMsg{Type: "call", ID: call.ID, Tool: call.Tool, Args: call.Args})
 }
 
@@ -1292,6 +1302,33 @@ func (b *Bridge) handleToolsList() map[string]any {
 				},
 			},
 			map[string]any{
+				"name":        "ExecuteUnityBatch",
+				"description": "Run 1-8 approved read-only queries in order. Each result has ok and text, snapshot or error. Check each item. Use ReadUnityToolResultPage for long results.",
+				"inputSchema": map[string]any{
+					"type": "object", "additionalProperties": false,
+					"required": []any{"calls"},
+					"properties": map[string]any{
+						"leaseToken": map[string]any{"type": "string", "description": "Optional Unity lease for the whole batch."},
+						"calls": map[string]any{
+							"type": "array", "minItems": 1, "maxItems": 8,
+							"items": map[string]any{
+								"type": "object", "additionalProperties": false,
+								"required": []any{"name"},
+								"properties": map[string]any{
+									"name": map[string]any{"type": "string", "enum": []any{
+										"GetEditorState", "GetPlayModeState", "GetSceneInfo", "ListLoadedScenes",
+										"GetConsoleLogs", "ListRootObjects", "ListChildren", "GetHierarchyTree",
+										"FindObjectsByName", "FindObjectsByComponent", "GetTransformPath", "GetTransform",
+										"InspectGameObject", "GetComponentProperties", "GetProperty",
+									}},
+									"arguments": map[string]any{"type": "object"},
+								},
+							},
+						},
+					},
+				},
+			},
+			map[string]any{
 				"name":        "DescribeUnityTool",
 				"description": "Get full parameter schema for a Unity tool.",
 				"inputSchema": map[string]any{
@@ -1321,6 +1358,10 @@ func (b *Bridge) handleToolsList() map[string]any {
 						"resultLimit":    map[string]any{"type": "integer", "default": 50, "minimum": 1, "maximum": 200},
 						"resultMaxChars": map[string]any{"type": "integer", "default": 8192, "minimum": 1024, "maximum": 32768},
 						"leaseToken":     map[string]any{"type": "string", "description": "Credential from AcquireUnityLease, if a Bridge reservation is active."},
+						"followSeconds": map[string]any{
+							"type": "integer", "default": 0, "minimum": 0, "maximum": clientWaitCapSeconds,
+							"description": "Bridge only. For ApplyScriptChanges or RunEditorScriptAsync, follow the original call through reloads or job completion for up to N seconds total. Only result lookups are repeated. 0 disables following. An earlier detachAfterSeconds wins.",
+						},
 						"detachAfterSeconds": map[string]any{
 							"type": "integer", "default": 0, "minimum": 0, "maximum": maxDetachAfterSeconds,
 							"description": "0 = wait for completion (up to 120 s). N>0: if the tool has not finished after N seconds, return its callId and state " +
@@ -1433,16 +1474,23 @@ func (b *Bridge) handleToolsCallContext(w http.ResponseWriter, req rpcRequest, c
 	}
 	var envelopeToken string
 	detachSecs := 0
-	if params.Name == "ExecuteUnityTool" {
+	followSecs := 0
+	if params.Name == "ExecuteUnityTool" || params.Name == "ExecuteUnityBatch" {
 		var err error
 		params.Arguments, envelopeToken, err = takeExecuteLeaseToken(params.Arguments)
 		if err != nil {
 			writeJSONRPCError(w, req.ID, -32602, "Invalid Unity lease credentials", err.Error())
 			return
 		}
+	}
+	if params.Name == "ExecuteUnityTool" {
+		var err error
 		// detachAfterSeconds is the Bridge's own: it decides when this handler stops waiting,
 		// so it is taken out of the envelope before the call goes to Unity (#37).
 		params.Arguments, detachSecs, err = takeExecuteDetachSeconds(params.Arguments)
+		if err == nil {
+			params.Arguments, followSecs, err = takeExecuteFollowSeconds(params.Arguments)
+		}
 		if err != nil {
 			writeToolCallResult(w, req.ID, callResult{Error: "Invalid params", Reason: err.Error(), ErrCode: -32602, Data: err.Error()},
 				effectiveToolName(params.Name, params.Arguments))
@@ -1467,6 +1515,13 @@ func (b *Bridge) handleToolsCallContext(w http.ResponseWriter, req rpcRequest, c
 		Response: make(chan callResult, 1),
 		Created:  time.Now(),
 		Context:  ctx,
+	}
+	if followSecs > 0 {
+		res := b.followScriptCall(call, target, token, followSecs, detachSecs)
+		if ctx.Err() == nil {
+			writeToolCallResult(w, req.ID, res, target)
+		}
+		return
 	}
 	if denial := b.admitUnityCall(call, token); denial != nil {
 		writeToolCallResult(w, req.ID, *denial, target)

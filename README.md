@@ -79,7 +79,13 @@ Download the latest zip from [Releases](https://github.com/lighfu/unity-agent/re
 
 ### Discover tools and resume MCP work
 
-Pass `{"query":"GetConsoleLogs InspectGameObject","format":"json","limit":2}` to `SearchUnityTool` to get each match's risk, required arguments, types and defaults. To continue the search, use `page.nextOffset` as `offset`.
+Pass `{"calls":[{"name":"GetEditorState"},{"name":"ListRootObjects"}]}` to `ExecuteUnityBatch` to run up to eight read-only queries in order. The input schema lists eligible tools in `calls.items.properties.name.enum`. Check each item's `ok` flag. A successful item contains `text` or a long result's `snapshot`. A failed item contains `error` and the remaining queries still run.
+
+For duplicate names, pass an `instanceId:123` from `FindObjectsByName` as `InspectGameObject.gameObjectName`. If several components share a type, use the component ID from the inspection as well. For example, call `GetProperty` with `{"goName":"instanceId:123","componentType":"instanceId:456","propertyPath":"m_Enabled"}`. Replace both IDs with values from the current Editor session.
+
+In Bridge mode, pass `{"name":"ApplyScriptChanges","arguments":{},"followSeconds":45}` to `ExecuteUnityTool` to wait across a reload. This also works for `RunEditorScriptAsync`. The budget includes the initial call and accepts up to 50 seconds. A shorter `detachAfterSeconds` takes precedence. Omit `followSeconds` or set it to zero to disable tracking. If the budget expires, use the returned `callId` to check the result before retrying.
+
+Pass `{"query":"GetConsoleLogs InspectGameObject","format":"json","limit":2}` to `SearchUnityTool` to get each match's risk, batch eligibility (`batchable`), required arguments, types and defaults. To continue the search, use `page.nextOffset` as `offset`.
 
 In Bridge mode, `GetUnityConnectionStatus` accepts `{"waitSeconds":30}` during compilation or reconnection. Check `readiness` before proceeding. A dialog returns `dialog_wait` immediately and a timeout returns the latest status.
 

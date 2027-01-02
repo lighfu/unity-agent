@@ -45,6 +45,8 @@ namespace AjisaiFlow.UnityAgent.Editor.MCP
             internal bool WasStarted;
             // A script import or job can outlive its MCP call. Keep only the SessionState id.
             internal string ReceiptId;
+            // Wire metadata for this response only. A later poll reads the actual receipt again.
+            internal bool FollowPending;
             internal bool IsApply => string.Equals(ToolName, "ApplyScriptChanges", StringComparison.OrdinalIgnoreCase);
             internal string ReceiptKey => IsApply ? "resumeId" : "jobId";
 

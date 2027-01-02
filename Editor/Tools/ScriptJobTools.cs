@@ -165,6 +165,7 @@ Same risk tier as RunEditorScript: this is arbitrary code execution.",
             }
             _runnable.Add(job);
             ToolCallLedger.TrackReceipt(Invoker.CurrentCall, nameof(RunEditorScriptAsync), receipt.Id);
+            if (Invoker.CurrentCall != null) Invoker.CurrentCall.FollowPending = true;
             EnsureDriver();
 
             Debug.Log($"[UnityAgent] RunEditorScriptAsync queued {receipt.Id}:\n{code}");
@@ -213,7 +214,7 @@ synchronous script occupies the editor's main thread.")]
             yield return WithNote(Describe(receipt), note);
         }
 
-        internal static Func<string> MatchOffMainThread(string jobId, int waitSeconds)
+        internal static Func<string> MatchOffMainThread(string jobId, int waitSeconds, Action<bool> reportPending = null)
         {
             return () =>
             {
@@ -226,6 +227,7 @@ synchronous script occupies the editor's main thread.")]
                     long remainingMs;
                     while (receipt.IsPending && (remainingMs = waitMs - clock.ElapsedMilliseconds) > 0)
                         Monitor.Wait(_receiptLock, (int)remainingMs);
+                    reportPending?.Invoke(receipt.IsPending);
                     return WithNote(Describe(receipt), note);
                 }
             };

@@ -35,11 +35,11 @@ namespace AjisaiFlow.UnityAgent.Editor.MCP
         }
 
         /// <summary>
-        /// MCP 経由で公開するのは 3 つのメタツールと GetUnityAgentInfo だけ。
+        /// MCP 経由で公開するのはメタツールと GetUnityAgentInfo だけ。
         /// 実際の ~456 Unity ツールは <see cref="Invoker"/> 内で名前ディスパッチする。
         /// これにより Claude Code の Zod validator の 60 秒タイムアウト問題を回避する。
         ///
-        /// GetUnityAgentInfo は他の 3 つと違い専用の実装を持たない。名前が [AgentTool] と一致して
+        /// GetUnityAgentInfo は専用の実装を持たない。名前が [AgentTool] と一致して
         /// いるので <see cref="Invoker"/> の通常の名前ディスパッチがそのまま拾い、引数バインドと
         /// メインスレッド投入は既存経路が処理する。ここに要るのはスキーマだけ。
         /// </summary>
@@ -50,6 +50,7 @@ namespace AjisaiFlow.UnityAgent.Editor.MCP
                 BuildSearchToolSchema(),
                 BuildDescribeToolSchema(),
                 BuildExecuteToolSchema(),
+                BuildBatchToolSchema(),
                 BuildAgentInfoToolSchema(),
             };
             return JNode.Obj(("tools", JNode.Arr(tools.ToArray())));
@@ -99,6 +100,23 @@ namespace AjisaiFlow.UnityAgent.Editor.MCP
                 ("required", JNode.Arr(JNode.Str("name")))
             ))
         );
+
+        static JNode BuildBatchToolSchema()
+        {
+            var item = JNode.Obj(
+                ("type", JNode.Str("object")), ("additionalProperties", JNode.Bool(false)),
+                ("required", JNode.Arr(JNode.Str("name"))),
+                ("properties", JNode.Obj(
+                    ("name", JNode.Obj(("type", JNode.Str("string")),
+                        ("enum", JNode.Arr(Invoker.BatchNames.Select(n => JNode.Str(n)).ToArray())))),
+                    ("arguments", JNode.Obj(("type", JNode.Str("object")))))));
+            var calls = JNode.Obj(("type", JNode.Str("array")), ("minItems", JNode.Num(1)),
+                ("maxItems", JNode.Num(Invoker.MaxBatchCalls)), ("items", item));
+            return JNode.Obj(("name", JNode.Str("ExecuteUnityBatch")),
+                ("description", JNode.Str("Run 1-8 approved read-only queries in order. Each result has ok and text, snapshot or error. Check each item. Use ReadUnityToolResultPage for long results.")),
+                ("inputSchema", JNode.Obj(("type", JNode.Str("object")), ("additionalProperties", JNode.Bool(false)),
+                    ("properties", JNode.Obj(("calls", calls))), ("required", JNode.Arr(JNode.Str("calls"))))));
+        }
 
         // Mirrored by the Bridge's ExecuteUnityTool schema (main.go handleToolsList); keep both in step.
         internal const string DetachDescriptionSuffix =
@@ -176,7 +194,7 @@ namespace AjisaiFlow.UnityAgent.Editor.MCP
 
             var exposeRisk = AgentSettings.MCPServerExposeRisk;
             var tokens = query.Split(new[] { ' ', ',', '\r', '\n', '\t' }, System.StringSplitOptions.RemoveEmptyEntries);
-            var matches = new List<(int score, string name, string desc, string category, ToolRisk risk, MethodInfo method)>();
+            var matches = new List<(int score, string name, string desc, string category, ToolRisk risk, MethodInfo method, bool batchable)>();
             var seen = new HashSet<string>(System.StringComparer.Ordinal);
 
             foreach (var info in ToolRegistry.GetAllTools())
@@ -193,7 +211,7 @@ namespace AjisaiFlow.UnityAgent.Editor.MCP
 
                 int score = MatchScore(name, desc, category, tokens);
                 if (score > 0)
-                    matches.Add((score, name, desc, category, info.resolvedRisk, method));
+                    matches.Add((score, name, desc, category, info.resolvedRisk, method, json && Invoker.CanBatch(info)));
             }
 
             matches.Sort((a, b) =>
@@ -221,6 +239,7 @@ namespace AjisaiFlow.UnityAgent.Editor.MCP
                 {
                     var m = matches[offset + i];
                     var item = JNode.Obj(("name", JNode.Str(m.name)), ("risk", JNode.Str(m.risk.ToString())),
+                        ("batchable", JNode.Bool(m.batchable)),
                         ("category", JNode.Str(m.category)), ("description", JNode.Str(ShortDescription(m.desc))),
                         ("inputSchema", Schema.BuildInputSchema(m.method)));
                     budget -= item.ToJson().Length + 1;
